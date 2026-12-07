@@ -1,0 +1,38 @@
+{
+    "configurations": [
+        {
+            "name": "Win322",
+            "includePath": [
+                "${workspaceFolder}/**", 
+                "${workspaceFolder}/FATFS/Target",
+                "${workspaceFolder}/FATFS/App",
+                "${workspaceFolder}/LWIP/App",
+                "${workspaceFolder}/LWIP/Target",
+                "${workspaceFolder}/USB_DEVICE/App",
+                "${workspaceFolder}/USB_DEVICE/Target", 
+                "${workspaceFolder}/Middlewares/Third_Party/LwIP/src/include", 
+                "${workspaceFolder}/Middlewares/Third_Party/LwIP/system", 
+                "${workspaceFolder}/Middlewares/Third_Party/FreeRTOS/Source/include", 
+                "${workspaceFolder}/Drivers/STM32H7xx_HAL_Driver/Inc", 
+                "${workspaceFolder}/Drivers/STM32H7xx_HAL_Driver/Inc/legacy",
+                "${workspaceFolder}/Middlewares/**",
+                "${workspaceFolder}/Middlewares/Third_Party/FatFs/src",
+                "${workspaceFolder}/Drivers/**",
+                "${workspaceFolder}/Core/Inc",
+                "C:/Keil_v5/ARM/ARMCC/include"
+
+            ],
+            "defines": [
+                "_DEBUG",
+                "UNICODE",
+                "_UNICODE",
+                "USE_PWR_LDO_SUPPLY",
+                "USE_HAL_DRIVER",
+                "STM32H723xx",
+                "__CC_ARM"
+            ]
+            
+        }
+    ],
+    "version": 4
+}
