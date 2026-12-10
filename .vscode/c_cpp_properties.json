@@ -29,7 +29,7 @@
                 "USE_PWR_LDO_SUPPLY",
                 "USE_HAL_DRIVER",
                 "STM32H723xx",
-                "__CC_ARM"
+                "__GNUC__"
             ]
             
         }
