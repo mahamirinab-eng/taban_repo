@@ -46,9 +46,14 @@ MEMORY
   ITCMRAM (xrw)    : ORIGIN = 0x00000000,   LENGTH = 64K
   DTCMRAM (xrw)    : ORIGIN = 0x20000000,   LENGTH = 128K
   FLASH    (rx)    : ORIGIN = 0x08000000,   LENGTH = 1024K
-  RAM_D1  (xrw)    : ORIGIN = 0x24000000,   LENGTH = 320K
-  RAM_D2  (xrw)    : ORIGIN = 0x30000000,   LENGTH = 32K
-  RAM_D3  (xrw)    : ORIGIN = 0x38000000,   LENGTH = 16K
+
+  ETH_RX_POOL (xrw) : ORIGIN = 0x24000000, LENGTH = 32K
+  RAM_D1      (xrw) : ORIGIN = 0x24008000, LENGTH = 288K
+
+  ETH_RX_DESC (xrw) : ORIGIN = 0x30000000, LENGTH = 256
+  ETH_TX_DESC (xrw) : ORIGIN = 0x30000100, LENGTH = 128
+
+  RAM_D3      (xrw) : ORIGIN = 0x38000000, LENGTH = 16K
 }
 
 /* Define output sections */
@@ -122,6 +127,30 @@ SECTIONS
     PROVIDE_HIDDEN (__fini_array_end = .);
   } >FLASH
 
+  /* Ethernet RX DMA descriptors */
+  .RxDescripSection (NOLOAD) :
+  {
+    . = ALIGN(32);
+    KEEP(*(.RxDescripSection))
+    . = ALIGN(32);
+  } >ETH_RX_DESC
+
+  /* Ethernet TX DMA descriptors */
+  .TxDescripSection (NOLOAD) :
+  {
+    . = ALIGN(32);
+    KEEP(*(.TxDescripSection))
+    . = ALIGN(32);
+  } >ETH_TX_DESC
+
+  /* Ethernet RX buffer pool */
+  .Rx_PoolSection (NOLOAD) :
+  {
+    . = ALIGN(32);
+    KEEP(*(.Rx_PoolSection))
+    KEEP(*(.bss.memp_memory_RX_POOL_base))
+    . = ALIGN(32);
+  } >ETH_RX_POOL
   /* used by the startup to initialize data */
   _sidata = LOADADDR(.data);
 

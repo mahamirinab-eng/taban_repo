@@ -112,6 +112,12 @@ const osEventFlagsAttr_t systemEvents_attributes = {
 };
 /* USER CODE BEGIN PV */
 
+static volatile uint8_t g_LwipReady = 0U;
+volatile uint8_t g_NetOnline = 0U;
+volatile uint32_t g_NetIPv4 = 0U;
+extern struct netif gnetif;
+
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -139,6 +145,25 @@ void StartTaskUsbTask(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static void NetApp_CheckStatus(void *arg)
+{
+    (void)arg;
+
+
+    if ((netif_is_link_up(&gnetif) != 0) &&
+        (netif_is_up(&gnetif) != 0) &&
+        !ip4_addr_isany_val(*netif_ip4_addr(&gnetif)))
+    {
+        g_NetIPv4 = ip4_addr_get_u32(netif_ip4_addr(&gnetif));
+        g_NetOnline = 1U;
+    }
+    else
+    {
+        g_NetIPv4 = 0U;
+        g_NetOnline = 0U;
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -289,9 +314,11 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE|RCC_OSCILLATORTYPE_LSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSE
+                              |RCC_OSCILLATORTYPE_LSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.LSEState = RCC_LSE_ON;
+  RCC_OscInitStruct.HSI48State = RCC_HSI48_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
   RCC_OscInitStruct.PLL.PLLM = 1;
@@ -904,6 +931,17 @@ void StartDefaultTask(void *argument)
   /* init code for USB_DEVICE */
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 5 */
+
+    /* Reset LAN PHY: assuming active-low reset */
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_RESET);
+    osDelay(20);
+
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_SET);
+    osDelay(100);
+
+    g_LwipReady = 1U;
+
+
   /* Infinite loop */
   for(;;)
   {
@@ -923,10 +961,51 @@ void StartTaskNetAppTask(void *argument)
 {
   /* USER CODE BEGIN StartTaskNetAppTask */
   /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
+ uint8_t was_online = 0U;
+
+    for (;;)
+    {
+        /* Wait until StartDefaultTask initializes lwIP */
+        if (g_LwipReady == 0U)
+        {
+            osDelay(100);
+            continue;
+        }
+
+        /* Request network status from lwIP thread */
+        if (tcpip_callback(NetApp_CheckStatus, NULL) != ERR_OK)
+        {
+            osDelay(1000);
+            continue;
+        }
+
+        osDelay(50);
+
+        if (g_NetOnline == 0U)
+        {
+            was_online = 0U;
+            osDelay(950);
+            continue;
+        }
+
+        /* Network is ready: link up + valid IPv4 address */
+        if (was_online == 0U)
+        {
+            was_online = 1U;
+
+            /* TODO: schedule initial modbus.yml check */
+        }
+
+        /*
+         * TODO:
+         * - Process Prometheus Remote Write transactions
+         * - Process pending historical measurements
+         * - Schedule YAML configuration updates
+         * - Monitor connection status and retries
+         */
+
+        osDelay(950);
+    }
   /* USER CODE END StartTaskNetAppTask */
 }
 
@@ -961,7 +1040,8 @@ void StartTaskSdTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
+    osDelay(150);
   }
   /* USER CODE END StartTaskSdTask */
 }
@@ -979,7 +1059,8 @@ void StartTaskUsbTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
+    osDelay(100);
   }
   /* USER CODE END StartTaskUsbTask */
 }
@@ -1014,9 +1095,6 @@ void MPU_Config(void)
   MPU_InitStruct.Number = MPU_REGION_NUMBER1;
   MPU_InitStruct.BaseAddress = 0x24000000;
   MPU_InitStruct.SubRegionDisable = 0x0;
-  MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE;
-  MPU_InitStruct.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
-  MPU_InitStruct.IsCacheable = MPU_ACCESS_CACHEABLE;
 
   HAL_MPU_ConfigRegion(&MPU_InitStruct);
   /* Enables the MPU */

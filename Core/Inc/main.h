@@ -110,10 +110,10 @@ void MX_GPIO_Init(void);
 #define RS_RX_4_GPIO_Port GPIOD
 #define RS_TX_4_Pin GPIO_PIN_1
 #define RS_TX_4_GPIO_Port GPIOD
-#define RS_RX_2_Pin GPIO_PIN_5
-#define RS_RX_2_GPIO_Port GPIOD
-#define RS_TX_2_Pin GPIO_PIN_6
+#define RS_TX_2_Pin GPIO_PIN_5
 #define RS_TX_2_GPIO_Port GPIOD
+#define RS_RX_2_Pin GPIO_PIN_6
+#define RS_RX_2_GPIO_Port GPIOD
 #define RS_RX_1_Pin GPIO_PIN_5
 #define RS_RX_1_GPIO_Port GPIOB
 #define RS_TX_1_Pin GPIO_PIN_6
