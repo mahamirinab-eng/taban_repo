@@ -64,14 +64,14 @@ UART_HandleTypeDef huart6;
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
-  .stack_size = 512 * 4,
+  .stack_size = 1024 * 4,
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
 /* Definitions for netAppTask */
 osThreadId_t netAppTaskHandle;
 const osThreadAttr_t netAppTask_attributes = {
   .name = "netAppTask",
-  .stack_size = 1536 * 4,
+  .stack_size = 2048 * 4,
   .priority = (osPriority_t) osPriorityNormal7,
 };
 /* Definitions for modbusTask */
