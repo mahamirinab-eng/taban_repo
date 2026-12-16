@@ -26,6 +26,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "prom_remote_write_tst.h"
+#include "unix.h"
+
 
 /* USER CODE END Includes */
 
@@ -71,7 +74,7 @@ const osThreadAttr_t defaultTask_attributes = {
 osThreadId_t netAppTaskHandle;
 const osThreadAttr_t netAppTask_attributes = {
   .name = "netAppTask",
-  .stack_size = 2048 * 4,
+  .stack_size = 8192 * 4,
   .priority = (osPriority_t) osPriorityNormal7,
 };
 /* Definitions for modbusTask */
@@ -116,6 +119,22 @@ static volatile uint8_t g_LwipReady = 0U;
 volatile uint8_t g_NetOnline = 0U;
 volatile uint32_t g_NetIPv4 = 0U;
 extern struct netif gnetif;
+
+// prom test varibles
+extern volatile uint8_t PromRW_TestScheduled;
+extern volatile err_t PromRW_TestQueueResult;
+extern volatile err_t PromRW_TestSendResult;
+extern volatile uint64_t PromRW_TestTimestampMs;
+extern RTC_HandleTypeDef hrtc;
+
+volatile static char ip_str[16];
+
+
+static uint64_t timestamp_ms = 0;
+static RTC_TimeTypeDef sTime_cur = {0};
+static RTC_DateTypeDef sDate_cur = {0};
+
+
 
 
 /* USER CODE END PV */
@@ -216,7 +235,13 @@ int main(void)
   MX_USART6_UART_Init();
   MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
+    // HAL_PWR_EnableBkUpAccess();
+    // __HAL_RCC_BKPRAM_CLK_ENABLE();
 
+    // if (HAL_PWREx_EnableBkUpReg() != HAL_OK)
+    // {
+    //     Error_Handler();
+    // }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -419,6 +444,11 @@ static void MX_RTC_Init(void)
   }
 
   /* USER CODE BEGIN Check_RTC_BKUP */
+  HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BCD);
+
+  // break the function and stop reinitializing!
+  if(sDate.Year == 0x26)
+    return 0;
 
   /* USER CODE END Check_RTC_BKUP */
 
@@ -996,13 +1026,23 @@ void StartTaskNetAppTask(void *argument)
             /* TODO: schedule initial modbus.yml check */
         }
 
-        /*
-         * TODO:
-         * - Process Prometheus Remote Write transactions
-         * - Process pending historical measurements
-         * - Schedule YAML configuration updates
-         * - Monitor connection status and retries
-         */
+        HAL_RTC_GetDate(&hrtc, &sDate_cur, RTC_FORMAT_BCD);
+        HAL_RTC_GetTime(&hrtc, &sTime_cur, RTC_FORMAT_BCD);
+
+       if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 0U))
+        {
+            
+            snprintf(ip_str, sizeof(ip_str), "%s", ip4addr_ntoa(netif_ip4_addr(&gnetif)));
+            timestamp_ms = RTC_GetUnixTimeMs(&hrtc);
+            
+
+            if (timestamp_ms >= 1704067200000ULL)
+            {
+                PromRW_TestSendOnce(timestamp_ms);
+                HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
+
+            }
+        }
 
         osDelay(950);
     }
@@ -1059,7 +1099,6 @@ void StartTaskUsbTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
-    HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
     osDelay(100);
   }
   /* USER CODE END StartTaskUsbTask */
