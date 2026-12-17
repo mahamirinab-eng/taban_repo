@@ -136,7 +136,7 @@ extern volatile uint32_t PromRW_DebugDroppedBytes;
 /* Shared CDC debug printer used by Remote Write and PromApp_Process(). */
 void PromRW_DebugPrintf(uint8_t level, const char *format, ...);
 
-/* TEST ADAPTATION: FreeRTOS-safe, one-shot call from NetAppTask. */
+/* TEST: FreeRTOS-safe, one-shot 27-metric batch in a single HTTP POST. */
 err_t PromRW_TestSendOnce(uint64_t unix_timestamp_ms);
 extern volatile uint8_t PromRW_TestScheduled;
 extern volatile err_t PromRW_TestQueueResult;

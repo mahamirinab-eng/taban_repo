@@ -1043,6 +1043,13 @@ void StartTaskNetAppTask(void *argument)
 
             }
         }
+        else if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 1U))
+        {
+            // send again after 1050ms
+            osDelay(100);
+            PromRW_TestScheduled = 0;
+
+        }
 
         osDelay(950);
     }

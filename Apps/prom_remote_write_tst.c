@@ -62,18 +62,18 @@
 #define PROM_RW_MAX_LABEL_VALUE_LENGTH   31U
 
 #define PROM_RW_PROTO_BUFFER_SIZE        4096U
-/* TEST ADAPTATION: The original 256 KiB buffer does not fit alongside the H723 application RAM; one test metric needs only a small buffer. Original directive retained below. */
+/* TEST ADAPTATION: The original 256 KiB buffer does not fit alongside the H723 application RAM; one 27-metric test batch uses a reduced buffer. Original directive retained below. */
 #if 0
 #define PROM_RW_BODY_BUFFER_SIZE         (256U * 1024U)
 #endif
 #define PROM_RW_BODY_BUFFER_SIZE         (4U * 1024U)
 #define PROM_RW_SNAPPY_PREFIX_RESERVE    8U
-/* TEST ADAPTATION: The original 128 KiB compression workspace is for history; 4 KiB is sufficient for a small test metric. Original directive retained below. */
+/* TEST ADAPTATION: The original 128 KiB compression workspace is for history; 4 KiB is sufficient for a small 27-metric batch. Original directive retained below. */
 #if 0
 #define PROM_RW_SNAPPY_WORK_SIZE         (128U * 1024U)
 #endif
 #define PROM_RW_SNAPPY_WORK_SIZE         (4U * 1024U)
-/* TEST ADAPTATION: A smaller Snappy hash table uses 1 KiB rather than 16 KiB for the one-metric test. Original directive retained below. */
+/* TEST ADAPTATION: A smaller Snappy hash table uses 1 KiB rather than 16 KiB for the 27-metric batch test. Original directive retained below. */
 #if 0
 #define PROM_RW_SNAPPY_HASH_BITS         12U
 #endif
@@ -553,10 +553,13 @@ static size_t PromRW_BuildProtobuf(uint8_t *dst, const char *metric_name, const 
  * Appends one complete TimeSeries to an already-started WriteRequest buffer.
  * This is the protobuf equivalent of appending formatted text to an array.
  */
-/* TEST ADAPTATION: Preserve the complete 27-metric and history builders below, disabled only for one-metric testing.
- * They are not needed by PromRW_SendMetric and would encourage use with reduced test-only buffers.
+/* TEST ADAPTATION: Preserve the complete 27-metric and history builders below, disabled only for one-metric testing in the prior revision.
+ * History code still needs the original larger buffers; keep its large-data paths disabled.
  */
-#if 0
+/* STAGE 3: Re-enable only the original 27-metric protobuf encoder.
+ * Previous one-metric test directive preserved for reference: #if 0
+ */
+#if 1
 static size_t PromRW_AppendTimeSeries(uint8_t *dst, size_t dst_size, const char *metric_name, const char *device_name, const char *label_name, const char *label_value, double value, uint64_t timestamp_ms)
 {
     uint8_t label_metric[144];
@@ -666,6 +669,12 @@ static size_t PromRW_BuildSungrowProtobuf(uint8_t *dst, size_t dst_size, const c
 }
 
 
+#endif /* STAGE 3: End of enabled 27-metric live protobuf builders. */
+
+/* STAGE 3: History-only builders must remain disabled: 4 KiB test buffers
+ * cannot support 480 timestamp rows. Original history code is preserved.
+ */
+#if 0
 /*
  * Returns one metric value by the same fixed index order used by the logger.
  */
@@ -1243,6 +1252,14 @@ static int PromRW_CompressBody(const uint8_t *src,
                            (unsigned long)(literal_length - compressed_length));
 
         return 1;
+    }
+
+    /* STAGE 3: The literal fallback must fit within our 4 KiB body.
+     * Never write beyond the buffer if a batch is incompressible.
+     */
+    if (literal_length > sizeof(PromRW_Body))
+    {
+        return 0;
     }
 
     if (source_is_history_body != 0U)
@@ -2288,7 +2305,10 @@ err_t PromRW_SendMetric(const char *metric_name, const char *device_name, const 
  * retained below but disabled for this one-metric firmware test.
  * PromRW_SendMetric and all its TCP, authentication, protobuf, Snappy and HTTP helpers remain active.
  */
-#if 0
+/* STAGE 3: Activate only PromRW_SendSungrowMetrics() for one 27-series POST.
+ * Previous one-metric test directive preserved for reference: #if 0
+ */
+#if 1
 err_t PromRW_SendSungrowMetrics(const char *device_name, const PromRW_SungrowMetrics_t *metrics, uint64_t timestamp_ms)
 {
     size_t protobuf_length;
@@ -2355,6 +2375,12 @@ err_t PromRW_SendSungrowMetrics(const char *device_name, const PromRW_SungrowMet
 }
 
 
+#endif /* STAGE 3: End of enabled 27-metric live API. */
+
+/* STAGE 3: Do not enable the historical large-buffer send path yet.
+ * Original functions below are preserved but intentionally disabled.
+ */
+#if 0
 err_t PromRW_SendSungrowHistory(const char *device_name, const PromRW_SungrowSample_t *rows, uint32_t row_count)
 {
     size_t protobuf_length;
@@ -2559,10 +2585,26 @@ PromRW_Result_t PromRW_GetResult(void)
 
 
 /* ========================================================================== */
-/* TEST ADAPTATION: FreeRTOS --> lwIP raw TCP bridge for exactly one test send. */
-/* Call PromRW_TestSendOnce() from NetAppTask, NOT the raw PromRW_SendMetric(). */
-/* Only test code below is new; original Prometheus logic above is unchanged. */
+/* TEST: one Remote Write POST containing all 27 Sungrow metric series.         */
+/* Keep the existing NetApp call PromRW_TestSendOnce(timestamp_ms).             */
+/* All raw TCP operations occur in lwIP's tcpip_thread via tcpip_callback().    */
 /* ========================================================================== */
+
+/* These are synthetic test values, not live inverter measurements. */
+static const PromRW_SungrowMetrics_t PromRW_TestMetrics27 =
+{
+    .total_power_yield     = 12345.6,
+    .daily_power_yield     = 12.3,
+    .total_active_power    = 1880.0,
+    .grid_frequency        = 50.0,
+    .internal_temperature  = 31.7,
+    .total_apparent_power  = 1975.0,
+    .total_dc_power        = 2020.0,
+    .work_state            = 1.0,
+    .mppt_v                = {300.1, 301.2, 302.3, 303.4, 304.5, 305.6, 306.7, 307.8, 308.9},
+    .mppt_a                = {3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9},
+    .total_reactive_power  = 15.0
+};
 
 volatile uint8_t PromRW_TestScheduled = 0U;
 volatile err_t PromRW_TestQueueResult = ERR_OK;
@@ -2573,21 +2615,24 @@ static void PromRW_TestSendInTcpipThread(void *argument)
 {
     (void)argument;
 
-    /* Original sender, with original server auth + protobuf/Snappy + HTTP. */
-    PromRW_TestSendResult = PromRW_SendMetric("taban_network_test", "stm32h723", NULL, NULL, 42.0, PromRW_TestTimestampMs);
+    /* One compressed Protobuf WriteRequest containing 27 time series. */
+    PromRW_TestSendResult = PromRW_SendSungrowMetrics(
+        "stm32h723_batch_test",
+        &PromRW_TestMetrics27,
+        PromRW_TestTimestampMs);
 }
 
 err_t PromRW_TestSendOnce(uint64_t unix_timestamp_ms)
 {
     err_t result;
 
-    /* RTC must already contain real UTC time: minimum is 2024-01-01 UTC. */
+    /* RTC timestamp must be UTC milliseconds (2024-01-01 or later). */
     if (unix_timestamp_ms < 1704067200000ULL)
     {
         return ERR_VAL;
     }
 
-    /* Never queue the sample a second time during this test session. */
+    /* Queue exactly one test batch per reset. */
     if (PromRW_TestScheduled != 0U)
     {
         return ERR_INPROGRESS;
