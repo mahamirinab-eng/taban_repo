@@ -139,6 +139,7 @@ static RTC_DateTypeDef sDate_cur = {0};
 extern char SDPath[4];   /* SD logical drive path */
 extern FATFS SDFatFS;    /* File system object for SD logical drive */
 extern FIL SDFile;       /* File object for SD */
+static PromLog_Context_t sd_log;
 
 
 
@@ -274,7 +275,13 @@ int main(void)
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  /* add queues, ... */
+    
+    /* Initialize the shared SD logger context. */
+    if (PromLog_TxInit(&sd_log, &SDFatFS, SDPath, &hcrc) != PROM_LOG_OK)
+    {
+        Error_Handler();
+    }
+
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -997,9 +1004,18 @@ void StartDefaultTask(void *argument)
 /* USER CODE END Header_StartTaskNetAppTask */
 void StartTaskNetAppTask(void *argument)
 {
-  /* USER CODE BEGIN StartTaskNetAppTask */
-  /* Infinite loop */
- uint8_t was_online = 0U;
+    /* USER CODE BEGIN StartTaskNetAppTask */
+    /* Infinite loop */
+    uint8_t was_online = 0U;
+
+    /* Prevent repeated logging of the one-shot test transmission. */
+    uint8_t test_logged = 0U;
+
+    /* Local SD logging result. */
+    PromLog_Result_t log_result;
+
+    /* Local workspace for the successfully transmitted snapshot. */
+    PromRW_SungrowSample_t sample;
 
     for (;;)
     {
@@ -1008,6 +1024,45 @@ void StartTaskNetAppTask(void *argument)
         {
             osDelay(100);
             continue;
+        }
+
+        /*
+         * Process the previous transmission before scheduling a new one.
+         * This also handles completed transmissions if the network goes down.
+         */
+        if (PromRW_TestScheduled != 0U)
+        {
+            /* Wait until the TCP/IP callback and transmission finish. */
+            if ((PromRW_TestSendResult == ERR_INPROGRESS) || (PromRW_IsBusy() != 0U))
+            {
+                osDelay(100);
+                continue;
+            }
+
+            /* Retrieve the exact snapshot accepted by the server. */
+            if (PromRW_GetSentSample(&sample) != 0U)
+            {
+                if (test_logged == 0U)
+                {
+                    /* Queue the transmitted snapshot for SD storage. */
+                    log_result = PromLog_TxSubmit(&sd_log, &sample);
+
+                    if (log_result == PROM_LOG_OK)
+                    {
+                        test_logged = 1U;
+                    }
+                    else if (log_result == PROM_LOG_QUEUE_FULL)
+                    {
+                        /* Retry submission without transmitting another sample. */
+                        osDelay(100);
+                        continue;
+                    }
+                }
+            }
+
+            /* Release the completed request and allow the next transmission. */
+            PromRW_TestScheduled = 0U;
+            test_logged = 0U;
         }
 
         /* Request network status from lwIP thread */
@@ -1037,7 +1092,7 @@ void StartTaskNetAppTask(void *argument)
         HAL_RTC_GetDate(&hrtc, &sDate_cur, RTC_FORMAT_BCD);
         HAL_RTC_GetTime(&hrtc, &sTime_cur, RTC_FORMAT_BCD);
 
-       if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 0U))
+        if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 0U))
         {
             
             snprintf(ip_str, sizeof(ip_str), "%s", ip4addr_ntoa(netif_ip4_addr(&gnetif)));
@@ -1051,13 +1106,13 @@ void StartTaskNetAppTask(void *argument)
 
             }
         }
-        else if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 1U))
-        {
-            // send again after 1050ms
-            osDelay(100);
-            PromRW_TestScheduled = 0;
+        // else if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 1U))
+        // {
+        //     // send again after 1050ms
+        //     osDelay(100);
+        //     PromRW_TestScheduled = 0;
 
-        }
+        // }
 
         osDelay(950);
     }
@@ -1093,12 +1148,19 @@ void StartTaskSdTask(void *argument)
 {
   /* USER CODE BEGIN StartTaskSdTask */
   /* Infinite loop */
-  for(;;)
-  {
-    PromLog_TestProcess( &SDFatFS, SDPath, &hcrc, (volatile PromLog_BackupState_t *)D3_BKPSRAM_BASE, timestamp_ms);
-    HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
-    osDelay(osKernelGetTickFreq());
-  }
+
+    /* Local workspace containing the received sample and CSV buffer. */
+    PromLog_Workspace_t workspace;
+
+    /* Result of the latest SD logging operation. */
+    PromLog_Result_t result;
+    
+    for(;;)
+    {
+        PromLog_TxProcess(&sd_log, &workspace, portMAX_DELAY);
+
+        HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
+    }
   /* USER CODE END StartTaskSdTask */
 }
 

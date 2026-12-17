@@ -5,10 +5,6 @@
  *
  * One timestamp = one fixed-size SD slot:
  * sequence,timestamp,metric0,...,metric26,CRC32\r\n
- *
- * SD TEST: based on the existing sd_logger implementation. The test controller
- * writes/reads 27 synthetic metrics every 10 seconds; existing logger APIs
- * are retained for the later offline-retransmission stage.
  */
 
 #ifndef SD_LOGGER_H
@@ -22,106 +18,135 @@ extern "C"
 #include <stdint.h>
 #include "ff.h"
 #include "stm32h7xx_hal.h"
-
-/* SD TEST: replace the old prom_remote_write.h dependency with the working
- * 27-series Remote Write test header. */
 #include "prom_remote_write_tst.h"
 
-/* Original storage capacity; do not silently change the log format or size. */
-#define PROM_LOG_CAPACITY_ROWS          4000000U
-#define PROM_LOG_SLOT_SIZE              1024U
+/* NEW: 0 = post-transmission logger; 1 = original retained-history logger. */
+#ifndef PROM_LOG_ENABLE_LEGACY
+#define PROM_LOG_ENABLE_LEGACY 0
+#endif
+/* Maximum number of transmitted snapshots waiting for the SD task. */
+#ifndef PROM_LOG_QUEUE_DEPTH
+#define PROM_LOG_QUEUE_DEPTH 8U
+#endif
+#if !PROM_LOG_ENABLE_LEGACY
+#include "FreeRTOS.h"
+#endif
+/* 10 hours of history at one complete snapshot every 5 seconds. */
+#define PROM_LOG_CAPACITY_ROWS       4000000U
 
-/* One complete 27-metric snapshot every ten seconds during this test. */
-#define PROM_LOG_TEST_INTERVAL_MS       10000U
+/* Every physical SD record occupies a fixed slot for direct random access. */
+#define PROM_LOG_SLOT_SIZE           1024U
 
-/* Public result codes returned by the original logger API. */
+/* Public result codes returned by the logger API. */
 typedef enum
 {
-    PROM_LOG_OK = 0,                /* Operation completed successfully. */
-    PROM_LOG_ARGUMENT_ERROR,        /* A required argument or state is invalid. */
-    PROM_LOG_FS_ERROR,              /* FatFS mount, seek, read or write failed. */
-    PROM_LOG_CRC_ERROR,             /* Stored record checksum does not match. */
-    PROM_LOG_PARSE_ERROR,           /* CSV fields are invalid, truncated or inconsistent. */
-    PROM_LOG_ROW_NOT_FOUND,         /* The expected sequence is not in this slot. */
-    PROM_LOG_ROW_TOO_LONG           /* Serialized record exceeds its allocated slot. */
+    PROM_LOG_OK = 0,
+    PROM_LOG_ARGUMENT_ERROR,
+    PROM_LOG_FS_ERROR,
+    PROM_LOG_CRC_ERROR,
+    PROM_LOG_PARSE_ERROR,
+    PROM_LOG_ROW_NOT_FOUND,
+    PROM_LOG_ROW_TOO_LONG
+#if !PROM_LOG_ENABLE_LEGACY
+    /* Additional results used only by the post-transmission logger. */
+    , PROM_LOG_QUEUE_FULL
+    , PROM_LOG_QUEUE_EMPTY
+    , PROM_LOG_STORAGE_FULL
+#endif
 } PromLog_Result_t;
 
-/* Same 32-byte Backup SRAM layout as the original logger. */
+/*
+ * Small persistent queue state stored in STM32 Backup SRAM.
+ * The inverse values help detect incomplete/corrupted retained writes.
+ */
 typedef struct
 {
-    uint32_t magic;                  /* Validity marker written last after updating backup state. */
-    uint32_t write_sequence;         /* Logical sequence allocated to the next SD record. */
-    uint32_t unsent_sequence;        /* First record not yet confirmed delivered. */
-    uint32_t write_sequence_inv;     /* Inverse check detects partial writes in Backup SRAM. */
-    uint32_t unsent_sequence_inv;    /* Inverse check detects pending-pointer corruption. */
-    uint32_t reserved[3];            /* Maintains the original 32-byte state structure. */
+    uint32_t magic;                  /* Identifies an initialized logger state. */
+    uint32_t write_sequence;         /* Next logical row sequence to write. */
+    uint32_t unsent_sequence;        /* Oldest logical row still waiting to send. */
+    uint32_t write_sequence_inv;     /* Bitwise inverse used for integrity checking. */
+    uint32_t unsent_sequence_inv;    /* Bitwise inverse used for integrity checking. */
+    uint32_t reserved[3];            /* Keeps the retained state at a cache-line-friendly size. */
 } PromLog_BackupState_t;
 
-/* Invalidate all persistent queue pointers in Backup SRAM. */
+#if PROM_LOG_ENABLE_LEGACY
+/* Clear retained Backup SRAM logger state and leave it invalid. */
 void PromLog_ClearBackupState(volatile PromLog_BackupState_t *backup);
-/* Mount FatFS, create log if missing and recover persistent queue positions. */
+
+/* Mount/prepare the SD log and restore queue state. */
 PromLog_Result_t PromLog_Init(FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup);
-/* Serialize, CRC-protect, sync and commit one complete 27-metric snapshot. */
+/* Append one complete timestamp + 27-metric snapshot to the ring. */
 PromLog_Result_t PromLog_Append(CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup, uint64_t timestamp_ms, const PromRW_SungrowMetrics_t *metrics, uint32_t *sequence_written);
-/* Fetch one expected sequence and verify its stored CRC before parsing. */
+/* Read and CRC-validate one logical row for transmission/retry. */
 PromLog_Result_t PromLog_Read(CRC_HandleTypeDef *hcrc, uint32_t sequence, uint64_t *timestamp_ms, PromRW_SungrowMetrics_t *metrics);
-/* Load several pending records while keeping their original timestamps. */
+/* Read the oldest pending rows with one file-open operation. */
 PromLog_Result_t PromLog_ReadPendingChunk(CRC_HandleTypeDef *hcrc, const volatile PromLog_BackupState_t *backup, PromRW_SungrowSample_t *rows, uint32_t max_rows, uint32_t *start_sequence, uint32_t *rows_read);
-/* Report whether any saved records still need network delivery. */
+
+/* Returns nonzero while at least one row is still unsent. */
 uint8_t PromLog_HasPending(const volatile PromLog_BackupState_t *backup);
-/* Return the sequence number of the oldest unacknowledged record. */
+/* Returns the oldest unsent logical sequence number. */
 uint32_t PromLog_GetUnsentSequence(const volatile PromLog_BackupState_t *backup);
-/* Advance the persistent delivery pointer after successful HTTP acknowledgment. */
+
+/* Confirms a complete history chunk and advances the persistent retry pointer once. */
 PromLog_Result_t PromLog_MarkSentCount(volatile PromLog_BackupState_t *backup, uint32_t start_sequence, uint32_t count);
-/* Acknowledge one previously sent sequence. */
+/* Confirms one complete row and advances the persistent retry pointer. */
 PromLog_Result_t PromLog_MarkSent(volatile PromLog_BackupState_t *backup, uint32_t sequence);
-/* Skip an unrecoverable record only when explicitly directed. */
+/* Skips one corrupt/unrecoverable pending row. */
 PromLog_Result_t PromLog_SkipPending(volatile PromLog_BackupState_t *backup);
-/* Destructive reset API retained but disabled for this SD hardware test. */
+/* Clear the history in case of any error found */
 PromLog_Result_t PromLog_ResetStorage(volatile PromLog_BackupState_t *backup);
 
-/* SD TEST: call periodically from the existing SD task, NOT tcpip_thread.
- * The function runs initialization once and appends one verified 27-metric
- * snapshot every 10 seconds. It never formats or deletes the SD card. */
-/* Poll the nonblocking test controller from the existing SD task. */
-void PromLog_TestProcess(FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup, uint64_t timestamp_ms);
+#else
+#if 0 /* Previous context-free API retained for reference. */
+/* NEW: initialize once before starting producer tasks (no SD I/O here).
+ * fs, drive_path and hcrc must remain valid for the lifetime of the logger.
+ * Existing log paths are on drive 0:, as in the original implementation.
+ */
+PromLog_Result_t PromLog_TxInit(FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc);
+/* Nonblocking task-context submission; copies the transmitted snapshot. */
+PromLog_Result_t PromLog_TxSubmit(uint64_t timestamp_ms, const PromRW_SungrowMetrics_t *metrics);
+/* SD task only. Wait for one queued snapshot and write it. */
+PromLog_Result_t PromLog_TxProcess(TickType_t wait_ticks);
+#endif
 
-/* Debug these in ordinary Expressions with the MCU halted. */
-typedef enum
+/* Caller-owned persistent context. Initialize to zero before first use.
+ * Only the SD task changes mounted; the queue handle and peripheral references
+ * remain unchanged after initialization. The context must outlive both tasks.
+ * No module-global or function-local static data is allocated in this mode.
+ */
+#include "queue.h"
+typedef struct
 {
-    PROM_LOG_TEST_NOT_STARTED = 0,
-    PROM_LOG_TEST_RUNNING = 1,
-    PROM_LOG_TEST_WRITE_VERIFIED = 2,
-    PROM_LOG_TEST_ERROR = 3
-} PromLog_TestState_t;
+    QueueHandle_t queue;
+    FATFS *fs;
+    const TCHAR *drive_path;
+    CRC_HandleTypeDef *hcrc;
+    uint8_t mounted;
+} PromLog_Context_t;
 
-/* Tracks whether the current SD test is idle, active, verified or failed. */
-extern volatile PromLog_TestState_t PromLog_TestState;
-/* Last status returned by filesystem mount and log recovery. */
-extern volatile PromLog_Result_t PromLog_TestInitResult;
-/* Last result of serializing and syncing one SD snapshot. */
-extern volatile PromLog_Result_t PromLog_TestWriteResult;
-/* Last result of re-reading and CRC-checking one stored snapshot. */
-extern volatile PromLog_Result_t PromLog_TestReadResult;
-/* Last underlying FatFS result, useful when storage access fails. */
-extern volatile FRESULT PromLog_TestFatFsResult;
-/* Counts completed SD writes since this MCU startup. */
-extern volatile uint32_t PromLog_TestWrittenCount;
-/* Counts records whose timestamp and all metrics were read back correctly. */
-extern volatile uint32_t PromLog_TestVerifiedCount;
-/* Logical sequence number of the latest record examined. */
-extern volatile uint32_t PromLog_TestLastSequence;
-/* Next write sequence recovered when initializing the logger. */
-extern volatile uint32_t PromLog_TestRecoveredRows;
-/* Becomes one when the previous boot's final record validates. */
-extern volatile uint8_t PromLog_TestRestartVerified;
-/* One means all 27 metrics and the timestamp matched after readback. */
-extern volatile uint8_t PromLog_TestValuesMatch;
-/* Actual Unix UTC millisecond timestamp stored in the latest record. */
-extern volatile uint64_t PromLog_TestLastTimestampMs;
+/* Temporary SD task workspace; declare locally in the SD task, not globally.
+ * Word alignment preserves the original hardware CRC buffer requirement.
+ * SD driver DMA/cache requirements must also be satisfied by the caller.
+ */
+typedef struct
+{
+    PromRW_SungrowSample_t sample;
+    uint32_t row_words[PROM_LOG_SLOT_SIZE / sizeof(uint32_t)];
+} PromLog_Workspace_t;
 
+/* Initialize a zeroed caller-owned context before starting the tasks.
+ * Allocates one FreeRTOS queue; does not mount or access the card.
+ */
+PromLog_Result_t PromLog_TxInit(PromLog_Context_t *ctx, FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc);
+/* Submit an existing complete snapshot by pointer; the queue copies it.
+ * Task context only, nonblocking. No extra sample is allocated here.
+ */
+PromLog_Result_t PromLog_TxSubmit(const PromLog_Context_t *ctx, const PromRW_SungrowSample_t *sample);
+/* SD task only. Receive and write one snapshot using caller-owned workspace. */
+PromLog_Result_t PromLog_TxProcess(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace, TickType_t wait_ticks);
+#endif /* PROM_LOG_ENABLE_LEGACY */
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SD_LOGGER_H */
+#endif

@@ -2658,3 +2658,31 @@ err_t PromRW_TestSendOnce(uint64_t unix_timestamp_ms)
 
     return result;
 }
+
+/*
+ * Retrieves the successfully transmitted test snapshot.
+ * The caller provides the destination memory.
+ */
+uint8_t PromRW_GetSentSample(PromRW_SungrowSample_t *sample)
+{
+    if (sample == NULL)
+    {
+        return 0U;
+    }
+
+    /* Verify that the scheduled test request completed successfully. */
+    if ((PromRW_TestScheduled == 0U) ||
+        (PromRW_TestSendResult != ERR_OK) ||
+        (PromRW_IsBusy() != 0U) ||
+        (PromRW_ResponseComplete == 0U) ||
+        (PromRW_GetResult() != PROM_RW_RESULT_SUCCESS))
+    {
+        return 0U;
+    }
+
+    /* Copy the exact timestamp and metrics used in the test request. */
+    sample->timestamp_ms = PromRW_TestTimestampMs;
+    sample->metrics = PromRW_TestMetrics27;
+
+    return 1U;
+}

@@ -117,6 +117,8 @@ PromRW_Result_t PromRW_GetResult(void);
 PromRW_Action_t PromRW_InspectResponse(void);
 PromRW_Action_t PromRW_GetRecommendedAction(void);
 
+uint8_t PromRW_GetSentSample(PromRW_SungrowSample_t *sample);
+
 extern volatile err_t PromRW_LastConnectResult;
 extern volatile err_t PromRW_LastWriteResult;
 extern volatile err_t PromRW_LastTcpError;
