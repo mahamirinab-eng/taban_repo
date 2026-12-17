@@ -28,6 +28,7 @@
 /* USER CODE BEGIN Includes */
 #include "prom_remote_write_tst.h"
 #include "unix.h"
+#include "sd_logger.h"
 
 
 /* USER CODE END Includes */
@@ -129,10 +130,15 @@ extern RTC_HandleTypeDef hrtc;
 
 volatile static char ip_str[16];
 
-
+// date and time
 static uint64_t timestamp_ms = 0;
 static RTC_TimeTypeDef sTime_cur = {0};
 static RTC_DateTypeDef sDate_cur = {0};
+
+// sd card
+extern char SDPath[4];   /* SD logical drive path */
+extern FATFS SDFatFS;    /* File system object for SD logical drive */
+extern FIL SDFile;       /* File object for SD */
 
 
 
@@ -235,13 +241,15 @@ int main(void)
   MX_USART6_UART_Init();
   MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
-    // HAL_PWR_EnableBkUpAccess();
-    // __HAL_RCC_BKPRAM_CLK_ENABLE();
 
-    // if (HAL_PWREx_EnableBkUpReg() != HAL_OK)
-    // {
-    //     Error_Handler();
-    // }
+  // backup ram enable
+    HAL_PWR_EnableBkUpAccess();
+    __HAL_RCC_BKPRAM_CLK_ENABLE();
+
+    if (HAL_PWREx_EnableBkUpReg() != HAL_OK)
+    {
+        Error_Handler();
+    }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -1087,8 +1095,9 @@ void StartTaskSdTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
+    PromLog_TestProcess( &SDFatFS, SDPath, &hcrc, (volatile PromLog_BackupState_t *)D3_BKPSRAM_BASE, timestamp_ms);
     HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
-    osDelay(150);
+    osDelay(osKernelGetTickFreq());
   }
   /* USER CODE END StartTaskSdTask */
 }
