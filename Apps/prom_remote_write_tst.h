@@ -61,8 +61,12 @@ typedef enum
 #define PROM_RW_DEBUG_LEVEL1              1U
 #define PROM_RW_DEBUG_LEVEL2              2U
 
+#if 0 /* Previous retry and acquisition intervals retained. */
 #define PROM_RETRY_DELAY_MS               3000U
 #define PROM_LOG_INTERVAL_MS              5000U
+#endif
+#define PROM_RETRY_DELAY_MS               10000U
+#define PROM_LOG_INTERVAL_MS              10000U
 #define PROM_SD_RETRY_MS                  1000U
 
 typedef struct
@@ -144,6 +148,37 @@ extern volatile uint8_t PromRW_TestScheduled;
 extern volatile err_t PromRW_TestQueueResult;
 extern volatile err_t PromRW_TestSendResult;
 extern volatile uint64_t PromRW_TestTimestampMs;
+
+
+/* Caller-owned request mailbox. Only the TCP/IP thread touches the raw TCP
+ * sender; task-side code reads the result after the phase becomes DONE. */
+typedef enum
+{
+    PROM_RW_ASYNC_IDLE = 0,
+    PROM_RW_ASYNC_START_QUEUED,
+    PROM_RW_ASYNC_WAITING,
+    PROM_RW_ASYNC_POLL_QUEUED,
+    PROM_RW_ASYNC_DONE
+} PromRW_AsyncPhase_t;
+
+typedef struct
+{
+    PromRW_SungrowSample_t sample;
+    const char *device_name;
+    volatile PromRW_AsyncPhase_t phase;
+    PromRW_Result_t result;
+    PromRW_Action_t action;
+    PromRW_FailureCause_t cause;
+    uint16_t http_status;
+    uint8_t http_complete; /* Valid final HTTP status and completed headers/close. */
+    err_t start_error;
+} PromRW_AsyncRequest_t;
+
+/* NetAppTask is the sole caller. Keep request and device_name alive until DONE. */
+err_t PromRW_AsyncStart(PromRW_AsyncRequest_t *request, const char *device_name, const PromRW_SungrowSample_t *sample);
+void PromRW_AsyncPoll(PromRW_AsyncRequest_t *request);
+/* Copies the existing synthetic 27-metric test values without transmitting. */
+uint8_t PromRW_TestAcquire(PromRW_SungrowSample_t *sample, uint64_t timestamp_ms);
 
 #ifdef __cplusplus
 }

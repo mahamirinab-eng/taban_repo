@@ -47,14 +47,16 @@ typedef enum
     PROM_LOG_PARSE_ERROR,
     PROM_LOG_ROW_NOT_FOUND,
     PROM_LOG_ROW_TOO_LONG
-#if !PROM_LOG_ENABLE_LEGACY
+#if 1 /* Persistent history also uses the queue results. */
     /* Additional results used only by the post-transmission logger. */
     , PROM_LOG_QUEUE_FULL
     , PROM_LOG_QUEUE_EMPTY
     , PROM_LOG_STORAGE_FULL
+    , PROM_LOG_NOT_DRAINED
 #endif
 } PromLog_Result_t;
 
+#if 0 /* Original logger declarations retained for reference. */
 /*
  * Small persistent queue state stored in STM32 Backup SRAM.
  * The inverse values help detect incomplete/corrupted retained writes.
@@ -145,6 +147,150 @@ PromLog_Result_t PromLog_TxSubmit(const PromLog_Context_t *ctx, const PromRW_Sun
 /* SD task only. Receive and write one snapshot using caller-owned workspace. */
 PromLog_Result_t PromLog_TxProcess(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace, TickType_t wait_ticks);
 #endif /* PROM_LOG_ENABLE_LEGACY */
+#endif
+
+
+/* Persistent history implementation. The old circular and post-success modes
+ * above are retained but are no longer selectable in this build. */
+#include "FreeRTOS.h"
+#include "queue.h"
+
+/* One retained 32-byte state. Invalid counters are rebuilt from LOG.CSV.
+ * Reserved words preserve the existing retained counter layout. */
+typedef struct
+{
+    uint32_t magic;
+    uint32_t write_sequence;
+    uint32_t sent_sequence;
+    uint32_t write_sequence_inv;
+    uint32_t sent_sequence_inv;
+    uint32_t reserved[3];
+} PromLog_BackupState_t;
+
+typedef enum
+{
+    PROM_LOG_CMD_APPEND = 0,
+    PROM_LOG_CMD_READ,
+    PROM_LOG_CMD_MARK_SENT,
+    PROM_LOG_CMD_MARK_SKIPPED,
+    PROM_LOG_CMD_CLEAR
+} PromLog_CommandType_t;
+
+/* A single FIFO serializes all FatFs and retained-counter operations. */
+typedef struct
+{
+    PromLog_CommandType_t type;
+    uint32_t sequence;
+    PromRW_SungrowSample_t sample;
+} PromLog_Command_t;
+
+typedef struct
+{
+    PromLog_CommandType_t type;
+    PromLog_Result_t result;
+    uint32_t sequence;
+    PromRW_SungrowSample_t sample;
+} PromLog_Reply_t;
+
+/* Caller-owned context. Only SdTask updates the committed counters and SD
+ * status; NetAppTask alone submits commands and receives control replies. */
+typedef struct
+{
+    QueueHandle_t queue;
+    QueueHandle_t replies;
+    FATFS *fs;
+    const TCHAR *drive_path;
+    CRC_HandleTypeDef *hcrc;
+    volatile PromLog_BackupState_t *backup;
+    volatile uint32_t write_sequence;
+    volatile uint32_t sent_sequence;
+    volatile uint8_t mounted;
+    volatile uint8_t ready;
+    volatile uint8_t active_command;
+    volatile PromLog_Result_t last_sd_result;
+    volatile uint32_t queued_count;
+    volatile uint32_t dequeued_count;
+    volatile uint32_t written_count;
+    volatile uint32_t queue_full_count;
+    volatile uint32_t write_error_count;
+    volatile uint32_t history_sent_count;
+    volatile uint32_t history_skipped_count;
+    volatile uint32_t dropped_append_count;
+    volatile uint32_t storage_clear_count;
+} PromLog_Context_t;
+
+/* SD task owns the current command. Failed storage commands are released
+ * so a missing card cannot prevent a READ failure reply. */
+typedef struct
+{
+    PromLog_Command_t command;
+    PromLog_Reply_t reply;
+    uint32_t row_words[PROM_LOG_SLOT_SIZE / sizeof(uint32_t)];
+    uint8_t command_pending;
+} PromLog_Workspace_t;
+
+typedef enum
+{
+    TRANSMIT_STATE = 0,
+    TRANSMIT_HISTORY_AND_RECORD_CURRENT_STATE
+} PromLog_TransmitState_t;
+
+typedef enum
+{
+    PROM_LOG_APP_IDLE = 0,
+    PROM_LOG_APP_LIVE_WAIT,
+    PROM_LOG_APP_READ_WAIT,
+    PROM_LOG_APP_HISTORY_READY,
+    PROM_LOG_APP_HISTORY_WAIT,
+    PROM_LOG_APP_MARK_READY,
+    PROM_LOG_APP_MARK_WAIT,
+    PROM_LOG_APP_CLEAR_WAIT
+} PromLog_AppPhase_t;
+
+/* The acquisition callback must fill the timestamp and all 27 metrics.
+ * Return nonzero on success; use the synthetic test data until Modbus is wired. */
+typedef uint8_t (*PromLog_AcquireFn)(PromRW_SungrowSample_t *sample, void *argument);
+
+/* NetAppTask-local state; no module-global application buffers are needed. */
+typedef struct
+{
+    PromLog_TransmitState_t state;
+    PromLog_AppPhase_t phase;
+    PromRW_AsyncRequest_t request;
+    PromRW_SungrowSample_t current;
+    PromLog_Reply_t reply;
+    TickType_t next_acquisition;
+    TickType_t retry_at;
+    uint32_t history_sequence;
+    uint8_t current_pending;
+    uint8_t failed_live_pending;
+    uint8_t mark_pending; /* Nonzero when the current history row was skipped. */
+    uint8_t fatal;
+    uint8_t retry_wait;
+    uint32_t acquired_count;
+    uint32_t acquisition_error_count;
+    uint32_t missed_interval_count;
+    uint32_t live_success_count;
+    uint32_t history_success_count;
+    uint32_t retry_count;
+    uint32_t skip_count;
+    uint32_t fatal_count;
+    uint32_t sd_row_skip_count;
+    uint32_t sd_state_skip_count;
+} PromLog_App_t;
+
+/* Initialize once before starting tasks; no filesystem operations here. */
+PromLog_Result_t PromLog_TxInit(PromLog_Context_t *ctx, FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup);
+/* Nonblocking append request; the FIFO copies the complete sample. */
+PromLog_Result_t PromLog_TxSubmit(PromLog_Context_t *ctx, const PromRW_SungrowSample_t *sample);
+/* SdTask only; workspace must be zero-initialized once before the loop. */
+PromLog_Result_t PromLog_TxProcess(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace, TickType_t wait_ticks);
+/* NetAppTask only; initialize and service the nonblocking state machine. */
+void PromLog_AppInit(PromLog_App_t *app);
+void PromLog_AppStep(PromLog_Context_t *ctx, PromLog_App_t *app, const char *device_name, uint8_t network_ready, PromLog_AcquireFn acquire, void *argument);
+/* Explicit operator action after correcting a fatal server/configuration error. */
+void PromLog_AppResume(PromLog_App_t *app);
+
 #ifdef __cplusplus
 }
 #endif

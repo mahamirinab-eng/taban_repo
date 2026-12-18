@@ -1620,6 +1620,21 @@ PromRW_Action_t PromRW_InspectResponse(void)
     PromRW_LastFailureCause = PROM_RW_CAUSE_NONE;
     PromRW_LastAction = PROM_RW_ACTION_NONE;
 
+    /* HISTORY: A status line alone does not confirm a complete response.
+     * Malformed responses remain fatal; interrupted transport is retryable. */
+    if (PromRW_ResponseMalformed != 0U)
+    {
+        PromRW_LastFailureCause = PROM_RW_CAUSE_HTTP_MALFORMED;
+        PromRW_LastAction = PROM_RW_ACTION_FATAL;
+        return PromRW_LastAction;
+    }
+    if ((PromRW_ResponseComplete == 0U) || (PromRW_ResponseHeadersComplete == 0U))
+    {
+        PromRW_LastFailureCause = PROM_RW_CAUSE_TRANSPORT;
+        PromRW_LastAction = PROM_RW_ACTION_RETRY_LATER;
+        return PromRW_LastAction;
+    }
+
     if ((status >= 200U) && (status <= 299U))
     {
         return PROM_RW_ACTION_NONE;
@@ -1996,7 +2011,12 @@ static err_t PromRW_Recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         PromRW_LastFailureCause = PROM_RW_CAUSE_TRANSPORT;
         PromRW_LastAction = PROM_RW_ACTION_RETRY_LATER;
 
+#if 0 /* Original return retained; do not leave an old PCB active. */
         return err;
+#endif
+        tcp_err(tpcb, NULL);
+        tcp_abort(tpcb);
+        return ERR_ABRT;
     }
 
     if (p == NULL)
@@ -2011,7 +2031,18 @@ static err_t PromRW_Recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
             PromRW_Result = PROM_RW_RESULT_RETRY;
         }
 
+#if 0 /* Original close handling accepted incomplete HTTP headers. */
         PromRW_ResponseComplete = 1U;
+#endif
+        PromRW_ResponseComplete = PromRW_ResponseHeadersComplete;
+        if (PromRW_ResponseMalformed != 0U)
+        {
+            PromRW_Result = PROM_RW_RESULT_DROP;
+        }
+        else if (PromRW_ResponseComplete == 0U)
+        {
+            PromRW_Result = PROM_RW_RESULT_RETRY;
+        }
         (void)PromRW_InspectResponse();
 
         PromRW_DebugPrintf(PROM_RW_DEBUG_LEVEL1,
@@ -2036,6 +2067,11 @@ static err_t PromRW_Recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         PromRW_TcpConnected = 0U;
         PromRW_Busy = 0U;
 
+        /* A close/abort after a completed response must not overwrite its result. */
+        tcp_err(tpcb, NULL);
+        tcp_recv(tpcb, NULL);
+        tcp_sent(tpcb, NULL);
+        tcp_poll(tpcb, NULL, 0U);
         if (tcp_close(tpcb) != ERR_OK)
         {
             tcp_abort(tpcb);
@@ -2083,7 +2119,12 @@ static err_t PromRW_Connected(void *arg, struct tcp_pcb *tpcb, err_t err)
         PromRW_TcpConnected = 0U;
         PromRW_Busy = 0U;
 
+#if 0 /* Original callback return retained. */
         return err;
+#endif
+        tcp_err(tpcb, NULL);
+        tcp_abort(tpcb);
+        return ERR_ABRT;
     }
 
     if (PromRW_LinkReady("TCP_CONNECTED") == 0U)
@@ -2684,5 +2725,147 @@ uint8_t PromRW_GetSentSample(PromRW_SungrowSample_t *sample)
     sample->timestamp_ms = PromRW_TestTimestampMs;
     sample->metrics = PromRW_TestMetrics27;
 
+    return 1U;
+}
+
+/* ========================================================================== */
+/* Persistent history: asynchronous, single-snapshot transport mailbox.       */
+/* ========================================================================== */
+
+/* Publish a completed result only from the TCP/IP thread. The memory barrier
+ * ensures that NetAppTask sees the result fields before it sees DONE. */
+static void PromRW_AsyncComplete(PromRW_AsyncRequest_t *request)
+{
+    request->action = PromRW_InspectResponse();
+    request->result = PromRW_GetResult();
+    request->cause = PromRW_LastFailureCause;
+    request->http_status = PromRW_LastHttpStatus;
+    request->http_complete = (uint8_t)((PromRW_ResponseComplete != 0U) && (PromRW_ResponseReceived != 0U) && (PromRW_ResponseMalformed == 0U));
+    /* Only a complete successful HTTP response may acknowledge a sample. */
+    if ((request->action == PROM_RW_ACTION_NONE) && ((request->result != PROM_RW_RESULT_SUCCESS) || (PromRW_ResponseComplete == 0U)))
+    {
+        request->action = PROM_RW_ACTION_RETRY_LATER;
+        request->result = PROM_RW_RESULT_RETRY;
+        request->cause = PROM_RW_CAUSE_TRANSPORT;
+    }
+    __DMB();
+    request->phase = PROM_RW_ASYNC_DONE;
+}
+
+/* Start one request inside the lwIP core thread. Do not rebuild or send
+ * another sample until this request has reached its terminal result. */
+static void PromRW_AsyncStartInCore(void *argument)
+{
+    PromRW_AsyncRequest_t *request = (PromRW_AsyncRequest_t *)argument;
+    __DMB();
+    if (PromRW_IsBusy() != 0U)
+    {
+        request->start_error = ERR_INPROGRESS;
+        request->result = PROM_RW_RESULT_RETRY;
+        request->action = PROM_RW_ACTION_RETRY_LATER;
+        request->cause = PROM_RW_CAUSE_TRANSPORT;
+        request->http_status = 0U;
+        request->http_complete = 0U;
+        __DMB();
+        request->phase = PROM_RW_ASYNC_DONE;
+        return;
+    }
+    /* Clear the previous result before any local encoding/argument failure. */
+    PromRW_ResetResponseParser();
+    PromRW_Result = PROM_RW_RESULT_IDLE;
+    request->start_error = PromRW_SendSungrowMetrics(request->device_name, &request->sample.metrics, request->sample.timestamp_ms);
+    if ((request->start_error == ERR_ARG) || (request->start_error == ERR_VAL))
+    {
+        request->result = PROM_RW_RESULT_DROP;
+        request->action = PROM_RW_ACTION_FATAL;
+        request->cause = PROM_RW_CAUSE_NONE;
+        request->http_status = 0U;
+        request->http_complete = 0U;
+        __DMB();
+        request->phase = PROM_RW_ASYNC_DONE;
+    }
+    else if (PromRW_IsBusy() != 0U)
+    {
+        __DMB();
+        request->phase = PROM_RW_ASYNC_WAITING;
+    }
+    else
+    {
+        PromRW_AsyncComplete(request);
+    }
+}
+
+/* Poll inside the core, after preceding TCP callbacks have returned. This
+ * prevents the task from observing an intermediate HTTP status or stale PCB. */
+static void PromRW_AsyncPollInCore(void *argument)
+{
+    PromRW_AsyncRequest_t *request = (PromRW_AsyncRequest_t *)argument;
+    if (PromRW_IsBusy() != 0U)
+    {
+        __DMB();
+        request->phase = PROM_RW_ASYNC_WAITING;
+    }
+    else
+    {
+        PromRW_AsyncComplete(request);
+    }
+}
+
+/* Copy one original sample and post a nonblocking start callback. On mailbox
+ * exhaustion the caller retains ownership and decides when to retry. */
+err_t PromRW_AsyncStart(PromRW_AsyncRequest_t *request, const char *device_name, const PromRW_SungrowSample_t *sample)
+{
+    err_t err;
+    if ((request == NULL) || (device_name == NULL) || (sample == NULL) || (sample->timestamp_ms == 0U))
+    {
+        return ERR_ARG;
+    }
+    if ((request->phase != PROM_RW_ASYNC_IDLE) && (request->phase != PROM_RW_ASYNC_DONE))
+    {
+        return ERR_INPROGRESS;
+    }
+    /* A retry may pass the mailbox's own retained sample. */
+    if (sample != &request->sample)
+    {
+        request->sample = *sample;
+    }
+    request->device_name = device_name;
+    request->http_complete = 0U;
+    request->phase = PROM_RW_ASYNC_START_QUEUED;
+    __DMB();
+    err = tcpip_try_callback(PromRW_AsyncStartInCore, request);
+    if (err != ERR_OK)
+    {
+        request->phase = PROM_RW_ASYNC_IDLE;
+    }
+    return err;
+}
+
+/* Request one nonblocking core-side status check. If the mailbox is full,
+ * keep WAITING and allow the next NetAppTask service iteration to try again. */
+void PromRW_AsyncPoll(PromRW_AsyncRequest_t *request)
+{
+    if ((request == NULL) || (request->phase != PROM_RW_ASYNC_WAITING))
+    {
+        return;
+    }
+    request->phase = PROM_RW_ASYNC_POLL_QUEUED;
+    __DMB();
+    if (tcpip_try_callback(PromRW_AsyncPollInCore, request) != ERR_OK)
+    {
+        request->phase = PROM_RW_ASYNC_WAITING;
+    }
+}
+
+/* Keep acquisition independent of the network. This is the same test data
+ * already used by PromRW_TestSendOnce(), not real Modbus measurements. */
+uint8_t PromRW_TestAcquire(PromRW_SungrowSample_t *sample, uint64_t timestamp_ms)
+{
+    if ((sample == NULL) || (timestamp_ms < 1704067200000ULL))
+    {
+        return 0U;
+    }
+    sample->timestamp_ms = timestamp_ms;
+    sample->metrics = PromRW_TestMetrics27;
     return 1U;
 }

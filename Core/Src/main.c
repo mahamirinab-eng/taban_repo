@@ -139,7 +139,12 @@ static RTC_DateTypeDef sDate_cur = {0};
 extern char SDPath[4];   /* SD logical drive path */
 extern FATFS SDFatFS;    /* File system object for SD logical drive */
 extern FIL SDFile;       /* File object for SD */
-static PromLog_Context_t sd_log;
+static PromLog_Context_t sd_log = { .backup = (volatile PromLog_BackupState_t *)D3_BKPSRAM_BASE};
+
+
+//net application 
+volatile static PromLog_App_t app;
+
 
 
 
@@ -189,6 +194,17 @@ static void NetApp_CheckStatus(void *arg)
         g_NetIPv4 = 0U;
         g_NetOnline = 0U;
     }
+}
+
+/*
+ * Acquires a complete metric snapshot with its RTC timestamp.
+ * Synthetic metrics are used until Modbus acquisition is implemented.
+ */
+static uint8_t Taban_AcquireSample(PromRW_SungrowSample_t *sample, void *argument)
+{
+    (void)argument;
+
+    return PromRW_TestAcquire(sample, RTC_GetUnixTimeMs(&hrtc));
 }
 
 /* USER CODE END 0 */
@@ -243,7 +259,7 @@ int main(void)
   MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
 
-  // backup ram enable
+    // backup ram enable
     HAL_PWR_EnableBkUpAccess();
     __HAL_RCC_BKPRAM_CLK_ENABLE();
 
@@ -277,7 +293,7 @@ int main(void)
   /* USER CODE BEGIN RTOS_QUEUES */
     
     /* Initialize the shared SD logger context. */
-    if (PromLog_TxInit(&sd_log, &SDFatFS, SDPath, &hcrc) != PROM_LOG_OK)
+    if (PromLog_TxInit(&sd_log, &SDFatFS, SDPath, &hcrc, sd_log.backup) != PROM_LOG_OK)
     {
         Error_Handler();
     }
@@ -1005,116 +1021,35 @@ void StartDefaultTask(void *argument)
 void StartTaskNetAppTask(void *argument)
 {
     /* USER CODE BEGIN StartTaskNetAppTask */
-    /* Infinite loop */
-    uint8_t was_online = 0U;
+    uint32_t last_net_check = HAL_GetTick() - 250U;
+    uint32_t now;
+    uint8_t network_ready;
 
-    /* Prevent repeated logging of the one-shot test transmission. */
-    uint8_t test_logged = 0U;
-
-    /* Local SD logging result. */
-    PromLog_Result_t log_result;
-
-    /* Local workspace for the successfully transmitted snapshot. */
-    PromRW_SungrowSample_t sample;
+    PromLog_AppInit(&app);
 
     for (;;)
     {
-        /* Wait until StartDefaultTask initializes lwIP */
-        if (g_LwipReady == 0U)
-        {
-            osDelay(100);
-            continue;
-        }
+        now = HAL_GetTick();
 
-        /*
-         * Process the previous transmission before scheduling a new one.
-         * This also handles completed transmissions if the network goes down.
-         */
-        if (PromRW_TestScheduled != 0U)
+        /* Periodically check the network status. */
+        if ((g_LwipReady != 0U) && ((now - last_net_check) >= 250U))
         {
-            /* Wait until the TCP/IP callback and transmission finish. */
-            if ((PromRW_TestSendResult == ERR_INPROGRESS) || (PromRW_IsBusy() != 0U))
+            if (tcpip_try_callback(NetApp_CheckStatus, NULL) == ERR_OK)
             {
-                osDelay(100);
-                continue;
-            }
-
-            /* Retrieve the exact snapshot accepted by the server. */
-            if (PromRW_GetSentSample(&sample) != 0U)
-            {
-                if (test_logged == 0U)
-                {
-                    /* Queue the transmitted snapshot for SD storage. */
-                    log_result = PromLog_TxSubmit(&sd_log, &sample);
-
-                    if (log_result == PROM_LOG_OK)
-                    {
-                        test_logged = 1U;
-                    }
-                    else if (log_result == PROM_LOG_QUEUE_FULL)
-                    {
-                        /* Retry submission without transmitting another sample. */
-                        osDelay(100);
-                        continue;
-                    }
-                }
-            }
-
-            /* Release the completed request and allow the next transmission. */
-            PromRW_TestScheduled = 0U;
-            test_logged = 0U;
-        }
-
-        /* Request network status from lwIP thread */
-        if (tcpip_callback(NetApp_CheckStatus, NULL) != ERR_OK)
-        {
-            osDelay(1000);
-            continue;
-        }
-
-        osDelay(50);
-
-        if (g_NetOnline == 0U)
-        {
-            was_online = 0U;
-            osDelay(950);
-            continue;
-        }
-
-        /* Network is ready: link up + valid IPv4 address */
-        if (was_online == 0U)
-        {
-            was_online = 1U;
-
-            /* TODO: schedule initial modbus.yml check */
-        }
-
-        HAL_RTC_GetDate(&hrtc, &sDate_cur, RTC_FORMAT_BCD);
-        HAL_RTC_GetTime(&hrtc, &sTime_cur, RTC_FORMAT_BCD);
-
-        if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 0U))
-        {
-            
-            snprintf(ip_str, sizeof(ip_str), "%s", ip4addr_ntoa(netif_ip4_addr(&gnetif)));
-            timestamp_ms = RTC_GetUnixTimeMs(&hrtc);
-            
-
-            if (timestamp_ms >= 1704067200000ULL)
-            {
-                PromRW_TestSendOnce(timestamp_ms);
-                HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
-
+                last_net_check = now;
             }
         }
-        // else if ((g_NetOnline != 0U) && (PromRW_TestScheduled == 1U))
-        // {
-        //     // send again after 1050ms
-        //     osDelay(100);
-        //     PromRW_TestScheduled = 0;
 
-        // }
+        /* Network availability must not prevent metric acquisition. */
+        network_ready = ((g_LwipReady != 0U) && (g_NetOnline != 0U)) ? 1U : 0U;
 
-        osDelay(950);
+        /* Execute the transmission and history recovery state machine. */
+        PromLog_AppStep(&sd_log, &app, "stm32h723_batch_test", network_ready, Taban_AcquireSample, NULL);
+
+        HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
+        
+        osDelay(pdMS_TO_TICKS(10U));
+    
     }
   /* USER CODE END StartTaskNetAppTask */
 }
@@ -1150,7 +1085,7 @@ void StartTaskSdTask(void *argument)
   /* Infinite loop */
 
     /* Local workspace containing the received sample and CSV buffer. */
-    PromLog_Workspace_t workspace;
+    PromLog_Workspace_t workspace = {0};
 
     /* Result of the latest SD logging operation. */
     PromLog_Result_t result;
