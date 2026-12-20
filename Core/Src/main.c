@@ -29,7 +29,7 @@
 #include "prom_remote_write_tst.h"
 #include "unix.h"
 #include "sd_logger.h"
-
+#include "yaml_app.h"
 
 /* USER CODE END Includes */
 
@@ -99,6 +99,13 @@ const osThreadAttr_t usbTask_attributes = {
   .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityLow,
 };
+/* Definitions for YmalTask */
+osThreadId_t YmalTaskHandle;
+const osThreadAttr_t YmalTask_attributes = {
+  .name = "YmalTask",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityLow7,
+};
 /* Definitions for fatfsMutex */
 osMutexId_t fatfsMutexHandle;
 const osMutexAttr_t fatfsMutex_attributes = {
@@ -143,7 +150,12 @@ static PromLog_Context_t sd_log = { .backup = (volatile PromLog_BackupState_t *)
 
 
 //net application 
-volatile static PromLog_App_t app;
+static PromLog_App_t app;
+
+// ymal application
+static SdService_Context_t sd_service;
+static YamlApp_Context_t yaml_app;
+
 
 
 
@@ -169,6 +181,7 @@ void StartTaskNetAppTask(void *argument);
 void StartTaskModbusTask(void *argument);
 void StartTaskSdTask(void *argument);
 void StartTaskUsbTask(void *argument);
+void StartYmalTask(void *argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -179,6 +192,7 @@ void StartTaskUsbTask(void *argument);
 
 static void NetApp_CheckStatus(void *arg)
 {
+    const uint8_t was_online = g_NetOnline;
     (void)arg;
 
 
@@ -193,6 +207,22 @@ static void NetApp_CheckStatus(void *arg)
     {
         g_NetIPv4 = 0U;
         g_NetOnline = 0U;
+    }
+
+    /* Publish network readiness as a persistent event from tcpip_thread.
+     * YmalTask waits for this event without clearing it. */
+    if ((systemEventsHandle != NULL) && (was_online != g_NetOnline))
+    {
+        if (g_NetOnline != 0U)
+        {
+            (void)osEventFlagsSet(systemEventsHandle,
+                                  TABAN_EVENT_NETWORK_READY);
+        }
+        else
+        {
+            (void)osEventFlagsClear(systemEventsHandle,
+                                    TABAN_EVENT_NETWORK_READY);
+        }
     }
 }
 
@@ -298,6 +328,18 @@ int main(void)
         Error_Handler();
     }
 
+
+    if (SdService_Init(&sd_service) != pdPASS)
+    {
+        Error_Handler();
+    }
+
+    if (YamlApp_Init(&yaml_app, &sd_service) != pdPASS)
+    {
+        Error_Handler();
+    }
+
+
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -318,13 +360,28 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+
+    /* CubeMX has declared YmalTask but this revision lacks its creation call.
+     * The guard also prevents duplicate creation after CubeMX regeneration. */
+    if (YmalTaskHandle == NULL)
+    {
+        YmalTaskHandle = osThreadNew(StartYmalTask, NULL, &YmalTask_attributes);
+    }
+    if (YmalTaskHandle == NULL)
+    {
+        Error_Handler();
+    }
   /* USER CODE END RTOS_THREADS */
 
   /* creation of systemEvents */
   systemEventsHandle = osEventFlagsNew(&systemEvents_attributes);
 
   /* USER CODE BEGIN RTOS_EVENTS */
-  /* add events, ... */
+    /* add events, ... */
+    if (systemEventsHandle == NULL)
+    {
+        Error_Handler();
+    }
   /* USER CODE END RTOS_EVENTS */
 
   /* Start scheduler */
@@ -1020,7 +1077,7 @@ void StartDefaultTask(void *argument)
 /* USER CODE END Header_StartTaskNetAppTask */
 void StartTaskNetAppTask(void *argument)
 {
-    /* USER CODE BEGIN StartTaskNetAppTask */
+  /* USER CODE BEGIN StartTaskNetAppTask */
     uint32_t last_net_check = HAL_GetTick() - 250U;
     uint32_t now;
     uint8_t network_ready;
@@ -1082,19 +1139,18 @@ void StartTaskModbusTask(void *argument)
 void StartTaskSdTask(void *argument)
 {
   /* USER CODE BEGIN StartTaskSdTask */
-  /* Infinite loop */
+    (void)argument;
 
-    /* Local workspace containing the received sample and CSV buffer. */
+    /* Only SdTask owns FatFs. Service one history request and one generic
+     * file request per iteration without blocking on either command queue. */
     PromLog_Workspace_t workspace = {0};
 
-    /* Result of the latest SD logging operation. */
-    PromLog_Result_t result;
-    
-    for(;;)
+    for (;;)
     {
-        PromLog_TxProcess(&sd_log, &workspace, portMAX_DELAY);
+        SdService_Step(&sd_service, &sd_log, &workspace, systemEventsHandle);
 
         HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
+        osDelay(1U);
     }
   /* USER CODE END StartTaskSdTask */
 }
@@ -1115,6 +1171,24 @@ void StartTaskUsbTask(void *argument)
     osDelay(100);
   }
   /* USER CODE END StartTaskUsbTask */
+}
+
+/* USER CODE BEGIN Header_StartYmalTask */
+/**
+* @brief Function implementing the YmalTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartYmalTask */
+void StartYmalTask(void *argument)
+{
+  /* USER CODE BEGIN StartYmalTask */
+    (void)argument;
+
+    /* This blocking application owns its Netconn and SD client.
+     * Staged configuration is not activated until a real parser is registered. */
+    YamlApp_Run(&yaml_app, systemEventsHandle);
+  /* USER CODE END StartYmalTask */
 }
 
  /* MPU Configuration */

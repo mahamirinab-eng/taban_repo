@@ -19,6 +19,7 @@ extern "C"
 #include "ff.h"
 #include "stm32h7xx_hal.h"
 #include "prom_remote_write_tst.h"
+#include "cmsis_os2.h"
 
 /* NEW: 0 = post-transmission logger; 1 = original retained-history logger. */
 #ifndef PROM_LOG_ENABLE_LEGACY
@@ -285,11 +286,118 @@ PromLog_Result_t PromLog_TxInit(PromLog_Context_t *ctx, FATFS *fs, const TCHAR *
 PromLog_Result_t PromLog_TxSubmit(PromLog_Context_t *ctx, const PromRW_SungrowSample_t *sample);
 /* SdTask only; workspace must be zero-initialized once before the loop. */
 PromLog_Result_t PromLog_TxProcess(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace, TickType_t wait_ticks);
+/* SdTask only: proactively mount and recover history using its existing algorithm. */
+PromLog_Result_t PromLog_StoragePrepare(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace);
 /* NetAppTask only; initialize and service the nonblocking state machine. */
 void PromLog_AppInit(PromLog_App_t *app);
 void PromLog_AppStep(PromLog_Context_t *ctx, PromLog_App_t *app, const char *device_name, uint8_t network_ready, PromLog_AcquireFn acquire, void *argument);
 /* Explicit operator action after correcting a fatal server/configuration error. */
 void PromLog_AppResume(PromLog_App_t *app);
+
+
+/* ========================================================================== */
+/* SdTask: general file queue processing and shared SD ownership.              */
+/* ========================================================================== */
+
+/* Reuse the existing systemEventsHandle; reserve two persistent bits.
+ * Do not auto-clear these bits in any receiving task. */
+#define TABAN_EVENT_SD_READY       (1UL << 0)
+#define TABAN_EVENT_NETWORK_READY  (1UL << 1)
+#define SD_FILE_QUEUE_DEPTH        1U
+#define SD_FILE_REPLY_DEPTH        1U
+#define SD_FILE_BLOCK_BYTES        512U
+#define SD_SERVICE_MOUNT_RETRY_MS  1000U
+#define SD_FILE_ENQUEUE_TIMEOUT_MS 5000U
+
+/* Keep these file commands independent of the existing history protocol. */
+typedef enum
+{
+    SD_FILE_OPEN = 0,
+    SD_FILE_WRITE,
+    SD_FILE_READ,
+    SD_FILE_SEEK,
+    SD_FILE_STAT,
+    SD_FILE_SYNC,
+    SD_FILE_CLOSE,
+    SD_FILE_RENAME,
+    SD_FILE_DELETE
+} SdFile_CommandType_t;
+
+/* The queue copies only the descriptor, not the pointed-to data or paths.
+ * The submitting task MUST keep all referenced objects valid until the reply.
+ * Each client owns one depth-one reply queue and one in-flight request. */
+typedef struct
+{
+    SdFile_CommandType_t type;
+    QueueHandle_t reply_queue;
+    uint32_t request_id;
+    uint32_t file_id;
+    void *buffer;
+    uint32_t length;
+    const TCHAR *path;
+    const TCHAR *path2;
+    FSIZE_t offset;
+    BYTE mode;
+} SdFile_Command_t;
+
+typedef struct
+{
+    uint32_t request_id;
+    FRESULT result;
+    uint32_t file_id;
+    uint32_t transferred_bytes;
+    FSIZE_t size;
+    BYTE attributes;
+} SdFile_Reply_t;
+
+/* A single general-purpose file slot preserves the current _FS_LOCK=2 budget:
+ * one general file + one temporary history file. A later multi-file service
+ * can extend this table, subject to FatFs configuration and RAM. */
+typedef struct
+{
+    QueueHandle_t queue;
+    FIL file;
+    QueueHandle_t file_owner;
+    uint32_t file_id;
+    uint32_t next_file_id;
+    uint8_t open;
+    uint8_t ready_published;
+    uint8_t mount_attempted;
+    TickType_t last_mount_attempt;
+    /* The current generated SD DMA driver does not enable its scratch path.
+     * Do not pass an arbitrary, possibly unaligned Ethernet pointer to DMA.
+     * This single aligned sector is shared by all general READ/WRITE commands. */
+    uint8_t dma_buffer[SD_FILE_BLOCK_BYTES] __attribute__((aligned(32)));
+} SdService_Context_t;
+
+typedef struct
+{
+    QueueHandle_t commands;
+    QueueHandle_t replies;
+    uint32_t next_request_id;
+} SdFile_Client_t;
+
+/* Call once before osKernelStart. Zero-initialize both contexts. */
+BaseType_t SdService_Init(SdService_Context_t *service);
+BaseType_t SdFile_ClientInit(SdFile_Client_t *client, QueueHandle_t commands);
+
+/* SdTask only: process at most one history and one generic file command.
+ * This function does not delay or wait for command queues. FatFs I/O itself
+ * remains synchronous. Mount/recovery is serialized with all file operations. */
+void SdService_Step(SdService_Context_t *service, PromLog_Context_t *history, PromLog_Workspace_t *workspace, osEventFlagsId_t events);
+
+/* Application-task API. Once enqueued, wait for the definitive reply; a caller
+ * cannot return on a timeout while SdTask might still dereference its buffer.
+ * Queue admission is bounded. Client objects may not be shared concurrently. */
+FRESULT SdFile_Open(SdFile_Client_t *client, const TCHAR *path, BYTE mode, uint32_t *file_id);
+FRESULT SdFile_Write(SdFile_Client_t *client, uint32_t file_id, const void *buffer, uint32_t length, uint32_t *written);
+FRESULT SdFile_Read(SdFile_Client_t *client, uint32_t file_id, void *buffer, uint32_t length, uint32_t *read_count);
+FRESULT SdFile_Seek(SdFile_Client_t *client, uint32_t file_id, FSIZE_t offset);
+FRESULT SdFile_Stat(SdFile_Client_t *client, const TCHAR *path, FSIZE_t *size, BYTE *attributes);
+FRESULT SdFile_Sync(SdFile_Client_t *client, uint32_t file_id);
+FRESULT SdFile_Close(SdFile_Client_t *client, uint32_t file_id);
+FRESULT SdFile_Rename(SdFile_Client_t *client, const TCHAR *old_path, const TCHAR *new_path);
+FRESULT SdFile_Delete(SdFile_Client_t *client, const TCHAR *path);
 
 #ifdef __cplusplus
 }

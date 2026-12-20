@@ -15,6 +15,7 @@
 #include "sd_logger.h"
 #include "main.h"
 #include "task.h"
+#include "bsp_driver_sd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1849,6 +1850,30 @@ static PromLog_Result_t PromLog_HistoryPrepare(PromLog_Context_t *ctx, PromLog_W
     return result;
 }
 
+/* SD service only: proactively mount/recover history without manufacturing
+ * a metric or a control command. Reuse the same verified prepare algorithm.
+ * The caller must invalidate all general file handles before this remount. */
+PromLog_Result_t PromLog_StoragePrepare(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace)
+{
+    PromLog_Result_t result;
+    if ((ctx == NULL) || (workspace == NULL) || (ctx->fs == NULL) || (ctx->drive_path == NULL))
+    {
+        return PROM_LOG_ARGUMENT_ERROR;
+    }
+    if (ctx->ready != 0U)
+    {
+        return PROM_LOG_OK;
+    }
+    result = PromLog_HistoryPrepare(ctx, workspace);
+    ctx->last_sd_result = result;
+    if (result != PROM_LOG_OK)
+    {
+        ctx->mounted = 0U;
+        ctx->ready = 0U;
+    }
+    return result;
+}
+
 /* Append one command at the committed boundary. A later mount reconciles
  * any full slot that reached the card before an SD operation failed. */
 static PromLog_Result_t PromLog_HistoryAppend(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace)
@@ -2492,4 +2517,489 @@ void PromLog_AppStep(PromLog_Context_t *ctx, PromLog_App_t *app, const char *dev
             app->phase = PROM_LOG_APP_READ_WAIT;
         }
     }
+}
+
+/* ========================================================================== */
+/* SdTask: general file queue processing and shared SD ownership.              */
+/* ========================================================================== */
+
+/* Create the single generic command queue. The original logger creates its
+ * own history queues, whose types, sizes and behavior remain unchanged. */
+BaseType_t SdService_Init(SdService_Context_t *service)
+{
+    if ((service == NULL) || (service->queue != NULL))
+    {
+        return pdFAIL;
+    }
+    service->queue = xQueueCreate(SD_FILE_QUEUE_DEPTH, sizeof(SdFile_Command_t));
+    return (service->queue != NULL) ? pdPASS : pdFAIL;
+}
+
+/* Every peer has its own reply queue, so no peer can consume another peer's
+ * result. Exactly one synchronous request per client is supported. */
+BaseType_t SdFile_ClientInit(SdFile_Client_t *client, QueueHandle_t commands)
+{
+    if ((client == NULL) || (commands == NULL) || (client->replies != NULL))
+    {
+        return pdFAIL;
+    }
+    client->replies = xQueueCreate(SD_FILE_REPLY_DEPTH, sizeof(SdFile_Reply_t));
+    if (client->replies == NULL)
+    {
+        return pdFAIL;
+    }
+    client->commands = commands;
+    client->next_request_id = 0U;
+    return pdPASS;
+}
+
+/* Clear the persistent readiness bit only on a transition. A successful mount
+ * can awaken any number of clients waiting with osFlagsNoClear. */
+static void SdService_Publish(SdService_Context_t *service, osEventFlagsId_t events, uint8_t ready)
+{
+    if ((events == NULL) || (ready == service->ready_published))
+    {
+        return;
+    }
+    if (ready != 0U)
+    {
+        (void)osEventFlagsSet(events, TABAN_EVENT_SD_READY);
+    }
+    else
+    {
+        (void)osEventFlagsClear(events, TABAN_EVENT_SD_READY);
+    }
+    service->ready_published = ready;
+}
+
+/* Drop the logical handle before any remount. A failed close on a removed
+ * card is tolerated: a later f_mount invalidates old FatFs object/lock IDs.
+ * File IDs are generation tokens, never raw FIL pointers. */
+static void SdService_Invalidate(SdService_Context_t *service)
+{
+    if (service->open != 0U)
+    {
+        (void)f_close(&service->file);
+    }
+    service->open = 0U;
+    service->file_owner = NULL;
+    service->file_id = 0U;
+    memset(&service->file, 0, sizeof(service->file));
+}
+
+/* A genuine media/filesystem failure invalidates both users of the mount.
+ * Missing files, access denied and stale logical handles are not media faults. */
+static uint8_t SdService_IsMediaError(FRESULT result)
+{
+    return (uint8_t)((result == FR_DISK_ERR) || (result == FR_INT_ERR) || (result == FR_NOT_READY) || (result == FR_TIMEOUT) || (result == FR_NO_FILESYSTEM));
+}
+
+static void SdService_MediaLost(SdService_Context_t *service, PromLog_Context_t *history, osEventFlagsId_t events)
+{
+    SdService_Publish(service, events, 0U);
+    SdService_Invalidate(service);
+    history->ready = 0U;
+    history->mounted = 0U;
+    service->mount_attempted = 1U;
+    service->last_mount_attempt = xTaskGetTickCount();
+}
+
+/* Verify both owner and generation. A delayed request from before a card
+ * failure cannot accidentally operate on a newly opened file. */
+static uint8_t SdService_OwnsFile(const SdService_Context_t *service, const SdFile_Command_t *command)
+{
+    return (uint8_t)((service->open != 0U) && (service->file_owner == command->reply_queue) && (service->file_id == command->file_id));
+}
+
+/* Execute exactly one bounded general file command. Network buffers can have
+ * arbitrary alignment: copying one sector via this shared DMA-safe buffer
+ * avoids handing their raw addresses to the current SDMMC driver. */
+static FRESULT SdService_Execute(SdService_Context_t *service, const SdFile_Command_t *command, SdFile_Reply_t *reply)
+{
+    FRESULT fr;
+    FILINFO info;
+    UINT bytes = 0U;
+
+    switch (command->type)
+    {
+        case SD_FILE_OPEN:
+            if (command->path == NULL)
+            {
+                return FR_INVALID_PARAMETER;
+            }
+            if (service->open != 0U)
+            {
+                return FR_LOCKED;
+            }
+            fr = f_open(&service->file, command->path, command->mode);
+            if (fr == FR_OK)
+            {
+                if (++service->next_file_id == 0U)
+                {
+                    ++service->next_file_id;
+                }
+                service->file_id = service->next_file_id;
+                service->file_owner = command->reply_queue;
+                service->open = 1U;
+                reply->file_id = service->file_id;
+                reply->size = f_size(&service->file);
+            }
+            return fr;
+
+        case SD_FILE_STAT:
+            if (command->path == NULL)
+            {
+                return FR_INVALID_PARAMETER;
+            }
+            fr = f_stat(command->path, &info);
+            if (fr == FR_OK)
+            {
+                reply->size = info.fsize;
+                reply->attributes = info.fattrib;
+            }
+            return fr;
+
+        case SD_FILE_RENAME:
+            if ((command->path == NULL) || (command->path2 == NULL))
+            {
+                return FR_INVALID_PARAMETER;
+            }
+            return f_rename(command->path, command->path2);
+
+        case SD_FILE_DELETE:
+            return (command->path != NULL) ? f_unlink(command->path) : FR_INVALID_PARAMETER;
+
+        default:
+            break;
+    }
+
+    if (SdService_OwnsFile(service, command) == 0U)
+    {
+        return FR_INVALID_OBJECT;
+    }
+
+    switch (command->type)
+    {
+        case SD_FILE_WRITE:
+            if ((command->length > SD_FILE_BLOCK_BYTES) || ((command->length != 0U) && (command->buffer == NULL)))
+            {
+                return FR_INVALID_PARAMETER;
+            }
+            if (command->length == 0U)
+            {
+                return FR_OK;
+            }
+            memcpy(service->dma_buffer, command->buffer, command->length);
+            fr = f_write(&service->file, service->dma_buffer, (UINT)command->length, &bytes);
+            reply->transferred_bytes = (uint32_t)bytes;
+            /* FatFs can return FR_OK with fewer bytes written (disk full). */
+            return ((fr == FR_OK) && (bytes != (UINT)command->length)) ? FR_DENIED : fr;
+
+        case SD_FILE_READ:
+            if ((command->length > SD_FILE_BLOCK_BYTES) || ((command->length != 0U) && (command->buffer == NULL)))
+            {
+                return FR_INVALID_PARAMETER;
+            }
+            if (command->length == 0U)
+            {
+                return FR_OK;
+            }
+            fr = f_read(&service->file, service->dma_buffer, (UINT)command->length, &bytes);
+            if ((fr == FR_OK) && (bytes != 0U))
+            {
+                memcpy(command->buffer, service->dma_buffer, bytes);
+                reply->transferred_bytes = (uint32_t)bytes;
+            }
+            return fr;
+
+        case SD_FILE_SEEK:
+            return f_lseek(&service->file, command->offset);
+
+        case SD_FILE_SYNC:
+            return f_sync(&service->file);
+
+        case SD_FILE_CLOSE:
+            fr = f_close(&service->file);
+            if (fr == FR_OK)
+            {
+                service->open = 0U;
+                service->file_id = 0U;
+                service->file_owner = NULL;
+            }
+            /* A failed close may leave a FatFs lock allocated. Force mount
+             * recovery instead of allowing an old file object to survive. */
+            return (fr == FR_OK) ? FR_OK : FR_DISK_ERR;
+
+        default:
+            return FR_INVALID_PARAMETER;
+    }
+}
+
+/* Process one descriptor, even if the card is unavailable; always return a
+ * result so a blocked peer can release its buffers and recover. The single
+ * in-flight request contract makes overwrite safe for depth-one replies. */
+static void SdService_ProcessFile(SdService_Context_t *service, PromLog_Context_t *history, osEventFlagsId_t events)
+{
+    SdFile_Command_t command;
+    SdFile_Reply_t reply = {0};
+
+    if (xQueueReceive(service->queue, &command, 0U) != pdPASS)
+    {
+        return;
+    }
+    reply.request_id = command.request_id;
+    reply.result = (history->ready != 0U) ? SdService_Execute(service, &command, &reply) : FR_NOT_READY;
+    if ((history->ready != 0U) && (SdService_IsMediaError(reply.result) != 0U))
+    {
+        SdService_MediaLost(service, history, events);
+    }
+    if (command.reply_queue != NULL)
+    {
+        (void)xQueueOverwrite(command.reply_queue, &reply);
+    }
+}
+
+/* One polling iteration: preserve the logger's entire existing command
+ * handler, but do not wait on its FIFO. Proactively mount at startup (YAML
+ * may need local configuration before the first metric). Never remount with
+ * an open general file. Card detection is owned here, not by each client. */
+void SdService_Step(SdService_Context_t *service, PromLog_Context_t *history, PromLog_Workspace_t *workspace, osEventFlagsId_t events)
+{
+    TickType_t now;
+    PromLog_Result_t result;
+
+    if ((service == NULL) || (history == NULL) || (workspace == NULL) || (service->queue == NULL))
+    {
+        return;
+    }
+    now = xTaskGetTickCount();
+    if ((history->ready != 0U) && (BSP_SD_IsDetected() != SD_PRESENT))
+    {
+        SdService_MediaLost(service, history, events);
+    }
+    if (history->ready == 0U)
+    {
+        SdService_Publish(service, events, 0U);
+        if (service->open != 0U)
+        {
+            SdService_Invalidate(service);
+        }
+        /* Existing queued history operations may initiate their own mount.
+         * Otherwise retry in the background without repeatedly mounting at 1 kHz. */
+        if ((uxQueueMessagesWaiting(history->queue) == 0U) && ((service->mount_attempted == 0U) || ((TickType_t)(now - service->last_mount_attempt) >= pdMS_TO_TICKS(SD_SERVICE_MOUNT_RETRY_MS))))
+        {
+            service->mount_attempted = 1U;
+            service->last_mount_attempt = now;
+            (void)PromLog_StoragePrepare(history, workspace);
+        }
+    }
+
+    /* History always receives first service in each iteration. */
+    result = PromLog_TxProcess(history, workspace, 0U);
+    if (history->ready == 0U)
+    {
+        SdService_Publish(service, events, 0U);
+        if (service->open != 0U)
+        {
+            SdService_Invalidate(service);
+        }
+        if (result != PROM_LOG_QUEUE_EMPTY)
+        {
+            service->mount_attempted = 1U;
+            service->last_mount_attempt = xTaskGetTickCount();
+        }
+    }
+    else
+    {
+        SdService_Publish(service, events, 1U);
+    }
+
+    /* Service at most one file operation even during a history backlog. */
+    SdService_ProcessFile(service, history, events);
+}
+
+/* Copy a descriptor into the shared command queue. Once accepted, an
+ * indefinite RTOS wait is deliberate: freeing caller-owned memory before a
+ * definitive reply would cause use-after-free. All FatFs operations retain
+ * their driver timeouts. Do not delete a task with a submitted command. */
+static FRESULT SdFile_Request(SdFile_Client_t *client, SdFile_Command_t *command, SdFile_Reply_t *reply)
+{
+    memset(reply, 0, sizeof(*reply));
+    if ((client == NULL) || (client->commands == NULL) || (client->replies == NULL))
+    {
+        return FR_INVALID_PARAMETER;
+    }
+    if (++client->next_request_id == 0U)
+    {
+        ++client->next_request_id;
+    }
+    command->request_id = client->next_request_id;
+    command->reply_queue = client->replies;
+    if (xQueueSend(client->commands, command, pdMS_TO_TICKS(SD_FILE_ENQUEUE_TIMEOUT_MS)) != pdPASS)
+    {
+        return FR_TIMEOUT;
+    }
+    do
+    {
+        if (xQueueReceive(client->replies, reply, portMAX_DELAY) != pdPASS)
+        {
+            continue;
+        }
+    } while (reply->request_id != command->request_id);
+    return reply->result;
+}
+
+/* Open a logical handle; no application owns or sees the actual FIL. */
+FRESULT SdFile_Open(SdFile_Client_t *client, const TCHAR *path, BYTE mode, uint32_t *file_id)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    FRESULT fr;
+    if (file_id == NULL)
+    {
+        return FR_INVALID_PARAMETER;
+    }
+    *file_id = 0U;
+    command.type = SD_FILE_OPEN;
+    command.path = path;
+    command.mode = mode;
+    fr = SdFile_Request(client, &command, &reply);
+    if (fr == FR_OK)
+    {
+        *file_id = reply.file_id;
+    }
+    return fr;
+}
+
+/* Split arbitrary received data into bounded sector-sized commands. No data
+ * is copied into a queue. Between pieces SdTask can record a metric row. */
+FRESULT SdFile_Write(SdFile_Client_t *client, uint32_t file_id, const void *buffer, uint32_t length, uint32_t *written)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    FRESULT fr;
+    uint32_t count = 0U;
+    if ((written == NULL) || ((buffer == NULL) && (length != 0U)))
+    {
+        return FR_INVALID_PARAMETER;
+    }
+    *written = 0U;
+    command.type = SD_FILE_WRITE;
+    command.file_id = file_id;
+    while (count < length)
+    {
+        command.buffer = (void *)((const uint8_t *)buffer + count);
+        command.length = length - count;
+        if (command.length > SD_FILE_BLOCK_BYTES)
+        {
+            command.length = SD_FILE_BLOCK_BYTES;
+        }
+        fr = SdFile_Request(client, &command, &reply);
+        count += reply.transferred_bytes;
+        *written = count;
+        if ((fr != FR_OK) || (reply.transferred_bytes != command.length))
+        {
+            return (fr != FR_OK) ? fr : FR_DENIED;
+        }
+    }
+    return FR_OK;
+}
+
+/* Read at most the requested bytes; a short successful read is EOF. */
+FRESULT SdFile_Read(SdFile_Client_t *client, uint32_t file_id, void *buffer, uint32_t length, uint32_t *read_count)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    FRESULT fr;
+    uint32_t count = 0U;
+    if ((read_count == NULL) || ((buffer == NULL) && (length != 0U)))
+    {
+        return FR_INVALID_PARAMETER;
+    }
+    *read_count = 0U;
+    command.type = SD_FILE_READ;
+    command.file_id = file_id;
+    while (count < length)
+    {
+        command.buffer = (uint8_t *)buffer + count;
+        command.length = length - count;
+        if (command.length > SD_FILE_BLOCK_BYTES)
+        {
+            command.length = SD_FILE_BLOCK_BYTES;
+        }
+        fr = SdFile_Request(client, &command, &reply);
+        count += reply.transferred_bytes;
+        *read_count = count;
+        if ((fr != FR_OK) || (reply.transferred_bytes < command.length))
+        {
+            return fr;
+        }
+    }
+    return FR_OK;
+}
+
+/* Simple request/reply wrappers. The path or offset remains valid during the
+ * wait; these functions do not directly access the filesystem. */
+FRESULT SdFile_Seek(SdFile_Client_t *client, uint32_t file_id, FSIZE_t offset)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    command.type = SD_FILE_SEEK;
+    command.file_id = file_id;
+    command.offset = offset;
+    return SdFile_Request(client, &command, &reply);
+}
+
+FRESULT SdFile_Stat(SdFile_Client_t *client, const TCHAR *path, FSIZE_t *size, BYTE *attributes)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    FRESULT fr;
+    command.type = SD_FILE_STAT;
+    command.path = path;
+    fr = SdFile_Request(client, &command, &reply);
+    if (fr == FR_OK)
+    {
+        if (size != NULL) { *size = reply.size; }
+        if (attributes != NULL) { *attributes = reply.attributes; }
+    }
+    return fr;
+}
+
+static FRESULT SdFile_HandleCommand(SdFile_Client_t *client, uint32_t file_id, SdFile_CommandType_t type)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    command.type = type;
+    command.file_id = file_id;
+    return SdFile_Request(client, &command, &reply);
+}
+
+FRESULT SdFile_Sync(SdFile_Client_t *client, uint32_t file_id)
+{
+    return SdFile_HandleCommand(client, file_id, SD_FILE_SYNC);
+}
+
+FRESULT SdFile_Close(SdFile_Client_t *client, uint32_t file_id)
+{
+    return SdFile_HandleCommand(client, file_id, SD_FILE_CLOSE);
+}
+
+FRESULT SdFile_Rename(SdFile_Client_t *client, const TCHAR *old_path, const TCHAR *new_path)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    command.type = SD_FILE_RENAME;
+    command.path = old_path;
+    command.path2 = new_path;
+    return SdFile_Request(client, &command, &reply);
+}
+
+FRESULT SdFile_Delete(SdFile_Client_t *client, const TCHAR *path)
+{
+    SdFile_Command_t command = {0};
+    SdFile_Reply_t reply;
+    command.type = SD_FILE_DELETE;
+    command.path = path;
+    return SdFile_Request(client, &command, &reply);
 }
