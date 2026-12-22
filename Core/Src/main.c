@@ -1102,9 +1102,6 @@ void StartTaskNetAppTask(void *argument)
 
         /* Execute the transmission and history recovery state machine. */
         PromLog_AppStep(&sd_log, &app, "stm32h723_batch_test", network_ready, Taban_AcquireSample, NULL);
-
-        HAL_GPIO_TogglePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin);
-        
         osDelay(pdMS_TO_TICKS(10U));
     
     }
@@ -1148,8 +1145,6 @@ void StartTaskSdTask(void *argument)
     for (;;)
     {
         SdService_Step(&sd_service, &sd_log, &workspace, systemEventsHandle);
-
-        HAL_GPIO_TogglePin(LED_MCU_1_GPIO_Port, LED_MCU_1_Pin);
         osDelay(1U);
     }
   /* USER CODE END StartTaskSdTask */
@@ -1259,6 +1254,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+	HAL_GPIO_WritePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin, GPIO_PIN_SET);
   while (1)
   {
   }

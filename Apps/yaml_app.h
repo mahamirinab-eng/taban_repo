@@ -44,9 +44,43 @@ typedef enum
     YAML_VALIDATION_IO_ERROR
 } YamlApp_Validation_t;
 
-/* The real verified parser must be connected by this adapter. It reads via
- * SdFile_* and builds a candidate without mutating the currently published
- * config. Close all logical file handles before returning. */
+/* Streaming schema validator for the supported modbus.yml block format.
+ * These are line/label limits, not limits on YAML file size or metric count. */
+#define YAML_VALIDATION_LINE_BYTES 512U
+#define YAML_VALIDATION_MAX_LABELS 16U
+#define YAML_VALIDATION_LABEL_KEY_BYTES 32U
+
+typedef enum
+{
+    YAML_CHECK_NONE = 0,
+    YAML_CHECK_IO,
+    YAML_CHECK_EMPTY,
+    YAML_CHECK_LINE_TOO_LONG,
+    YAML_CHECK_CHARACTER,
+    YAML_CHECK_SYNTAX,
+    YAML_CHECK_INDENTATION,
+    YAML_CHECK_UNKNOWN_KEY,
+    YAML_CHECK_DUPLICATE_KEY,
+    YAML_CHECK_MISSING_FIELD,
+    YAML_CHECK_INVALID_VALUE,
+    YAML_CHECK_ADDRESS_RANGE,
+    YAML_CHECK_LABEL_LIMIT,
+    YAML_CHECK_SIZE_MISMATCH
+} YamlApp_CheckError_t;
+
+typedef struct
+{
+    volatile YamlApp_CheckError_t error;
+    volatile uint32_t line;
+    volatile uint32_t bytes_read;
+    volatile uint32_t module_count;
+    volatile uint32_t metric_count;
+    volatile FRESULT fatfs_result;
+} YamlApp_ValidationReport_t;
+
+/* Optional runtime parser: read via SdFile_*, build a candidate without
+ * mutating the published config, and close every logical handle before return.
+ * The built-in validator only validates the on-card file. */
 typedef YamlApp_Validation_t (*YamlApp_ValidateFn)(SdFile_Client_t *storage, const TCHAR *path, void *argument);
 /* Publish/swap the validated candidate only after successful local loading or
  * a successful commit. The callback owns any Modbus synchronization needed. */
@@ -54,15 +88,18 @@ typedef void (*YamlApp_PublishFn)(void *argument);
 
 typedef struct
 {
+    /* Task resources and parser callbacks. */
     SdFile_Client_t storage;
     HttpFile_Context_t http;
     YamlApp_ValidateFn validate;
     YamlApp_PublishFn publish;
     void *parser_argument;
+
+    /* Update state and debugger counters. */
     volatile YamlApp_State_t state;
     volatile YamlApp_Validation_t local_validation;
     volatile YamlApp_Validation_t staged_validation;
-    volatile uint8_t configuration_valid;
+    volatile uint8_t configuration_valid; /* Active on-card file validated; not proof of runtime publication. */
     volatile uint8_t force_download; /* Debugger/operator: one fresh GET. */
     uint8_t local_checked;
     volatile uint32_t head_count;
@@ -70,12 +107,16 @@ typedef struct
     volatile uint32_t commit_count;
     volatile uint32_t publication_count;
     volatile uint32_t failure_count;
+    YamlApp_ValidationReport_t validation_report;
 } YamlApp_Context_t;
 
 /* Call before the scheduler; allocation of the depth-one reply queue only. */
 BaseType_t YamlApp_Init(YamlApp_Context_t *ctx, SdService_Context_t *service);
-/* Register only before starting the task. No fake/default validator exists. */
+/* Override before starting the task. NULL explicitly disables validation. */
 void YamlApp_SetParser(YamlApp_Context_t *ctx, YamlApp_ValidateFn validate, YamlApp_PublishFn publish, void *argument);
+/* Default streaming schema validator; argument points to a report owned by
+ * the caller. This is not a general-purpose YAML parser. */
+YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const TCHAR *path, void *argument);
 /* The CubeMX task entry calls this blocking, never-returning application. */
 void YamlApp_Run(YamlApp_Context_t *ctx, osEventFlagsId_t events);
 

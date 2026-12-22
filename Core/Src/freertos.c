@@ -68,7 +68,7 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, char *pcTaskName)
 /* USER CODE BEGIN 5 */
 void vApplicationMallocFailedHook(void)
 {
-	HAL_GPIO_WritePin(LED_MCU_0_GPIO_Port, LED_MCU_1_Pin, GPIO_PIN_SET);
+	HAL_GPIO_WritePin(LED_MCU_0_GPIO_Port, LED_MCU_0_Pin, GPIO_PIN_SET);
    /* vApplicationMallocFailedHook() will only be called if
    configUSE_MALLOC_FAILED_HOOK is set to 1 in FreeRTOSConfig.h. It is a hook
    function that will get called if a call to pvPortMalloc() fails.

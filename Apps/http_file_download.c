@@ -16,6 +16,10 @@
 #error "Enable LWIP_NETCONN and both Netconn timeout options in lwipopts.h"
 #endif
 
+/* --------------------------------------------------------------------------
+ * HTTP header and metadata parsing
+ * -------------------------------------------------------------------------- */
+
 static int HttpFile_StrNicmp(const char *a, const char *b, size_t length)
 {
     size_t i;
@@ -492,9 +496,7 @@ static void HttpFile_DebugDumpPreview(HttpFile_Context_t *ctx)
         return;
     }
 
-    PromRW_DebugPrintf(PROM_RW_DEBUG_LEVEL2,
-                       "[HTTPDL][L2] body preview %u bytes\r\n",
-                       (unsigned int)ctx->DebugPreviewLength);
+    PromRW_DebugPrintf(PROM_RW_DEBUG_LEVEL2, "[HTTPDL][L2] body preview %u bytes\r\n", (unsigned int)ctx->DebugPreviewLength);
 
     offset = 0U;
     while (offset < ctx->DebugPreviewLength)
@@ -528,6 +530,10 @@ static void HttpFile_DebugDumpPreview(HttpFile_Context_t *ctx)
 }
 
 
+/* --------------------------------------------------------------------------
+ * Streaming body and HTTP framing
+ * -------------------------------------------------------------------------- */
+
 static uint8_t HttpFile_WriteBody(HttpFile_Context_t *ctx, const uint8_t *data, uint16_t length)
 {
     uint32_t written;
@@ -538,7 +544,8 @@ static uint8_t HttpFile_WriteBody(HttpFile_Context_t *ctx, const uint8_t *data, 
         return 1U;
     }
 
-    if (((uint32_t)length > (UINT32_MAX - ctx->BytesReceived)) || ((ctx->MaxBytes != 0U) && ((ctx->BytesReceived > ctx->MaxBytes) || ((uint32_t)length > (ctx->MaxBytes - ctx->BytesReceived)))))
+    if (((uint32_t)length > (UINT32_MAX - ctx->BytesReceived)) ||
+        ((ctx->MaxBytes != 0U) && ((ctx->BytesReceived > ctx->MaxBytes) || ((uint32_t)length > (ctx->MaxBytes - ctx->BytesReceived)))))
     {
         ctx->LastError = HTTP_FILE_ERROR_FILE_TOO_LARGE;
         return 0U;
@@ -625,9 +632,7 @@ static uint8_t HttpFile_ProcessChunked(HttpFile_Context_t *ctx, const uint8_t *d
                         return 0U;
                     }
 
-                    PromRW_DebugPrintf(PROM_RW_DEBUG_LEVEL2,
-                                       "[HTTPDL][L2] chunk size=%lu\r\n",
-                                       (unsigned long)chunk_size);
+                    PromRW_DebugPrintf(PROM_RW_DEBUG_LEVEL2, "[HTTPDL][L2] chunk size=%lu\r\n", (unsigned long)chunk_size);
 
                     ctx->ChunkLineLength = 0U;
 
@@ -990,6 +995,10 @@ void HttpFile_Init(HttpFile_Context_t *ctx, SdFile_Client_t *storage)
 /* A missing file is a normal condition. All other storage errors must be
  * distinguished from 'not present' so an inaccessible active file is never
  * mistaken for an empty configuration. Directory names are rejected. */
+/* --------------------------------------------------------------------------
+ * On-card staging and server version checks
+ * -------------------------------------------------------------------------- */
+
 static FRESULT HttpFile_Exists(HttpFile_Context_t *ctx, const TCHAR *path, uint8_t *exists, FSIZE_t *size)
 {
     BYTE attributes = 0U;
@@ -1184,23 +1193,126 @@ FRESULT HttpFile_DiscardStaged(HttpFile_Context_t *ctx)
     return fr;
 }
 
+/* --------------------------------------------------------------------------
+ * Blocking HTTP transport (one Netconn owned by the calling task)
+ * -------------------------------------------------------------------------- */
+
+static HttpFile_Error_t HttpFile_SendRequest(HttpFile_Context_t *ctx)
+{
+    char request[HTTP_FILE_REQUEST_BUFFER_SIZE];
+    const char *method = (ctx->Operation == HTTP_FILE_OPERATION_CHECK_MODBUS) ? "HEAD" : "GET";
+    int request_length;
+    size_t request_sent = 0U;
+    size_t bytes_written;
+    err_t err;
+
+    const char *request_format =
+        "%s %s HTTP/1.1\r\n"
+        "Host: %s:%u\r\n"
+        "User-Agent: STM32H723\r\n"
+        "Accept: */*\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n";
+
+    request_length = snprintf(request, sizeof(request), request_format, method, ctx->RemotePath, ctx->ServerIp, (unsigned int)ctx->Port);
+    if ((request_length <= 0) || ((size_t)request_length >= sizeof(request)))
+    {
+        return HTTP_FILE_ERROR_ARGUMENT;
+    }
+    /* lwIP 2.2.1 requires bytes_written when send_timeout is enabled.
+     * A successful timed write can send only part of the HTTP request. */
+    while (request_sent < (size_t)request_length)
+    {
+        bytes_written = 0U;
+        err = netconn_write_partly(ctx->connection, &request[request_sent], (size_t)request_length - request_sent, NETCONN_COPY, &bytes_written);
+        if ((err == ERR_OK) && (bytes_written == 0U))
+        {
+            err = ERR_TIMEOUT;
+        }
+        ctx->LastTcpError = err;
+        if ((err != ERR_OK) || (bytes_written > ((size_t)request_length - request_sent)))
+        {
+            return (err == ERR_TIMEOUT) ? HTTP_FILE_ERROR_TIMEOUT : HTTP_FILE_ERROR_TCP_WRITE;
+        }
+        request_sent += bytes_written;
+    }
+
+    return HTTP_FILE_ERROR_NONE;
+}
+
+/* Process one complete response, releasing every netbuf before returning.
+ * The SD client waits for each write before the Ethernet payload is released. */
+static HttpFile_Error_t HttpFile_ReceiveResponse(HttpFile_Context_t *ctx)
+{
+    struct netbuf *buffer = NULL;
+    void *payload;
+    u16_t length;
+    err_t err;
+    HttpFile_Error_t error;
+
+    while (ctx->TransferComplete == 0U)
+    {
+        buffer = NULL;
+        err = netconn_recv(ctx->connection, &buffer);
+        ctx->LastTcpError = err;
+        if (err == ERR_CLSD)
+        {
+            /* An orderly FIN is a valid delimiter only for identity bodies.
+             * Content-Length and chunked responses must have completed. */
+            if ((ctx->HeaderComplete == 0U) || (ctx->BodyMode != HTTP_FILE_BODY_IDENTITY))
+            {
+                error = HTTP_FILE_ERROR_TRUNCATED;
+                goto receive_failed;
+            }
+            ctx->TransferComplete = 1U;
+            break;
+        }
+        if ((err != ERR_OK) || (buffer == NULL))
+        {
+            error = (err == ERR_TIMEOUT) ? HTTP_FILE_ERROR_TIMEOUT : HTTP_FILE_ERROR_TCP;
+            goto receive_failed;
+        }
+        netbuf_first(buffer);
+        do
+        {
+            err = netbuf_data(buffer, &payload, &length);
+            if (err != ERR_OK)
+            {
+                ctx->LastTcpError = err;
+                error = HTTP_FILE_ERROR_TCP;
+                goto receive_failed;
+            }
+            if (HttpFile_ProcessIncoming(ctx, (const uint8_t *)payload, length) == 0U)
+            {
+                error = (ctx->LastError != HTTP_FILE_ERROR_NONE) ? ctx->LastError : HTTP_FILE_ERROR_FILE_WRITE;
+                goto receive_failed;
+            }
+            /* The blocking SD service has finished using payload before
+             * we advance or release the corresponding netbuf. */
+        } while ((ctx->TransferComplete == 0U) && (netbuf_next(buffer) >= 0));
+        netbuf_delete(buffer);
+        buffer = NULL;
+    }
+
+    return HTTP_FILE_ERROR_NONE;
+
+receive_failed:
+    if (buffer != NULL)
+    {
+        netbuf_delete(buffer);
+    }
+    return error;
+}
+
 /* Stream one complete HTTP transaction in task context. All network waits
  * block only this application. The original HTTP parser consumes individual
  * contiguous netbuf pieces and calls the synchronous SD queue client. */
 static HttpFile_Result_t HttpFile_Run(HttpFile_Context_t *ctx, const char *server_ip, uint16_t port, const char *remote_path, const char *staging_path, uint32_t max_bytes, HttpFile_Operation_t operation)
 {
     ip_addr_t address;
-    char request[HTTP_FILE_REQUEST_BUFFER_SIZE];
-    struct netbuf *buffer = NULL;
-    const char *method;
-    void *payload;
-    u16_t length;
     err_t err;
     FRESULT fr;
     SdFile_Client_t *storage;
-    int request_length;
-    size_t request_sent = 0U;
-    size_t bytes_written;
     uint8_t update_required;
     HttpFile_Error_t error = HTTP_FILE_ERROR_NONE;
 
@@ -1219,7 +1331,19 @@ static HttpFile_Result_t HttpFile_Run(HttpFile_Context_t *ctx, const char *serve
         ctx->Result = HTTP_FILE_RESULT_FAILED;
         return ctx->Result;
     }
-    if ((server_ip == NULL) || (remote_path == NULL) || (port == 0U) || (max_bytes == 0U) || (remote_path[0] != '/') || (strchr(remote_path, '\r') != NULL) || (strchr(remote_path, '\n') != NULL) || (strlen(server_ip) >= sizeof(ctx->ServerIp)) || (strlen(remote_path) >= sizeof(ctx->RemotePath)) || ((operation != HTTP_FILE_OPERATION_CHECK_MODBUS) && ((staging_path == NULL) || (strlen(staging_path) >= sizeof(ctx->TempPath)) || (strncmp(staging_path, "0:/", 3U) != 0))))
+    if ((server_ip == NULL) ||
+        (remote_path == NULL) ||
+        (port == 0U) ||
+        (max_bytes == 0U) ||
+        (remote_path[0] != '/') ||
+        (strchr(remote_path, '\r') != NULL) ||
+        (strchr(remote_path, '\n') != NULL) ||
+        (strlen(server_ip) >= sizeof(ctx->ServerIp)) ||
+        (strlen(remote_path) >= sizeof(ctx->RemotePath)) ||
+        ((operation != HTTP_FILE_OPERATION_CHECK_MODBUS) &&
+         ((staging_path == NULL) ||
+          (strlen(staging_path) >= sizeof(ctx->TempPath)) ||
+          (strncmp(staging_path, "0:/", 3U) != 0))))
     {
         ctx->LastError = HTTP_FILE_ERROR_ARGUMENT;
         ctx->Result = HTTP_FILE_RESULT_FAILED;
@@ -1241,7 +1365,6 @@ static HttpFile_Result_t HttpFile_Run(HttpFile_Context_t *ctx, const char *serve
     ctx->MaxBytes = max_bytes;
     ctx->Busy = 1U;
     ctx->Result = HTTP_FILE_RESULT_IN_PROGRESS;
-    method = (operation == HTTP_FILE_OPERATION_CHECK_MODBUS) ? "HEAD" : "GET";
 
     if (operation != HTTP_FILE_OPERATION_CHECK_MODBUS)
     {
@@ -1277,75 +1400,16 @@ static HttpFile_Result_t HttpFile_Run(HttpFile_Context_t *ctx, const char *serve
         error = HTTP_FILE_ERROR_TCP_CONNECT;
         goto failed;
     }
-    request_length = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: STM32H723\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", method, ctx->RemotePath, ctx->ServerIp, (unsigned int)ctx->Port);
-    if ((request_length <= 0) || ((size_t)request_length >= sizeof(request)))
+    error = HttpFile_SendRequest(ctx);
+    if (error != HTTP_FILE_ERROR_NONE)
     {
-        error = HTTP_FILE_ERROR_ARGUMENT;
         goto failed;
     }
-    /* lwIP 2.2.1 requires bytes_written when send_timeout is enabled.
-     * A successful timed write can send only part of the HTTP request. */
-    while (request_sent < (size_t)request_length)
-    {
-        bytes_written = 0U;
-        err = netconn_write_partly(ctx->connection, &request[request_sent],
-                                  (size_t)request_length - request_sent,
-                                  NETCONN_COPY, &bytes_written);
-        if ((err == ERR_OK) && (bytes_written == 0U))
-        {
-            err = ERR_TIMEOUT;
-        }
-        ctx->LastTcpError = err;
-        if ((err != ERR_OK) || (bytes_written > ((size_t)request_length - request_sent)))
-        {
-            error = (err == ERR_TIMEOUT) ? HTTP_FILE_ERROR_TIMEOUT : HTTP_FILE_ERROR_TCP_WRITE;
-            goto failed;
-        }
-        request_sent += bytes_written;
-    }
 
-    while (ctx->TransferComplete == 0U)
+    error = HttpFile_ReceiveResponse(ctx);
+    if (error != HTTP_FILE_ERROR_NONE)
     {
-        buffer = NULL;
-        err = netconn_recv(ctx->connection, &buffer);
-        ctx->LastTcpError = err;
-        if (err == ERR_CLSD)
-        {
-            /* An orderly FIN is a valid delimiter only for identity bodies.
-             * Content-Length and chunked responses must have completed. */
-            if ((ctx->HeaderComplete == 0U) || (ctx->BodyMode != HTTP_FILE_BODY_IDENTITY))
-            {
-                error = HTTP_FILE_ERROR_TRUNCATED;
-                goto failed;
-            }
-            ctx->TransferComplete = 1U;
-            break;
-        }
-        if ((err != ERR_OK) || (buffer == NULL))
-        {
-            error = (err == ERR_TIMEOUT) ? HTTP_FILE_ERROR_TIMEOUT : HTTP_FILE_ERROR_TCP;
-            goto failed;
-        }
-        netbuf_first(buffer);
-        do
-        {
-            err = netbuf_data(buffer, &payload, &length);
-            if (err != ERR_OK)
-            {
-                ctx->LastTcpError = err;
-                error = HTTP_FILE_ERROR_TCP;
-                goto failed;
-            }
-            if (HttpFile_ProcessIncoming(ctx, (const uint8_t *)payload, length) == 0U)
-            {
-                error = (ctx->LastError != HTTP_FILE_ERROR_NONE) ? ctx->LastError : HTTP_FILE_ERROR_FILE_WRITE;
-                goto failed;
-            }
-            /* The blocking SD service has finished using payload before
-             * we advance or release the corresponding netbuf. */
-        } while ((ctx->TransferComplete == 0U) && (netbuf_next(buffer) >= 0));
-        netbuf_delete(buffer);
-        buffer = NULL;
+        goto failed;
     }
 
     err = HttpFile_ReleaseConnection(ctx);
@@ -1399,10 +1463,6 @@ static HttpFile_Result_t HttpFile_Run(HttpFile_Context_t *ctx, const char *serve
     return ctx->Result;
 
 failed:
-    if (buffer != NULL)
-    {
-        netbuf_delete(buffer);
-    }
     (void)HttpFile_ReleaseConnection(ctx);
     ctx->Busy = 0U;
     if (ctx->CleanupPending != 0U)
@@ -1435,23 +1495,43 @@ HttpFile_Result_t HttpFile_DownloadModbusYml(HttpFile_Context_t *ctx)
  * or installs the file, and rejects Taban's known active/transaction paths. */
 HttpFile_Result_t HttpFile_DownloadToSD(HttpFile_Context_t *ctx, const char *server_ip, uint16_t port, const char *remote_path, const char *staging_path, uint32_t max_bytes)
 {
-    const char *reserved[] = {HTTP_FILE_MODBUS_SD_PATH, HTTP_FILE_MODBUS_VER_PATH, HTTP_FILE_MODBUS_TEMP_PATH, HTTP_FILE_MODBUS_BAK_PATH, HTTP_FILE_VERSION_TMP_PATH, HTTP_FILE_VERSION_BAK_PATH, "0:/DATA/LOG.CSV"};
+    const char *reserved[] =
+    {
+        HTTP_FILE_MODBUS_SD_PATH,
+        HTTP_FILE_MODBUS_VER_PATH,
+        HTTP_FILE_MODBUS_TEMP_PATH,
+        HTTP_FILE_MODBUS_BAK_PATH,
+        HTTP_FILE_VERSION_TMP_PATH,
+        HTTP_FILE_VERSION_BAK_PATH,
+        "0:/DATA/LOG.CSV"
+    };
     size_t i;
     if ((staging_path == NULL) || (strstr(staging_path, "..") != NULL) || (strchr(staging_path, '\\') != NULL))
     {
-        if (ctx != NULL) { ctx->LastError = HTTP_FILE_ERROR_ARGUMENT; }
+        if (ctx != NULL)
+        {
+            ctx->LastError = HTTP_FILE_ERROR_ARGUMENT;
+        }
         return HTTP_FILE_RESULT_FAILED;
     }
     for (i = 0U; i < sizeof(reserved) / sizeof(reserved[0]); ++i)
     {
-        if ((strlen(staging_path) == strlen(reserved[i])) && (HttpFile_StrNicmp(staging_path, reserved[i], strlen(reserved[i])) == 0))
+        if ((strlen(staging_path) == strlen(reserved[i])) &&
+            (HttpFile_StrNicmp(staging_path, reserved[i], strlen(reserved[i])) == 0))
         {
-            if (ctx != NULL) { ctx->LastError = HTTP_FILE_ERROR_ARGUMENT; }
+            if (ctx != NULL)
+            {
+                ctx->LastError = HTTP_FILE_ERROR_ARGUMENT;
+            }
             return HTTP_FILE_RESULT_FAILED;
         }
     }
     return HttpFile_Run(ctx, server_ip, port, remote_path, staging_path, max_bytes, HTTP_FILE_OPERATION_DOWNLOAD);
 }
+
+/* --------------------------------------------------------------------------
+ * Config transaction: recovery, metadata, and validated commit
+ * -------------------------------------------------------------------------- */
 
 /* Recover an interrupted configuration transaction using existing filenames.
  * VTP is written/synced BEFORE any active-file rename. Its presence means
@@ -1470,18 +1550,30 @@ FRESULT HttpFile_RecoverModbusYml(HttpFile_Context_t *ctx)
         return FR_INVALID_PARAMETER;
     }
     fr = HttpFile_Exists(ctx, HTTP_FILE_VERSION_TMP_PATH, &marker, NULL);
-    if (fr != FR_OK) { goto done; }
+    if (fr != FR_OK)
+    {
+        goto done;
+    }
     fr = HttpFile_Exists(ctx, HTTP_FILE_MODBUS_BAK_PATH, &yaml_backup, NULL);
-    if (fr != FR_OK) { goto done; }
+    if (fr != FR_OK)
+    {
+        goto done;
+    }
     fr = HttpFile_Exists(ctx, HTTP_FILE_VERSION_BAK_PATH, &version_backup, NULL);
-    if (fr != FR_OK) { goto done; }
+    if (fr != FR_OK)
+    {
+        goto done;
+    }
     if ((marker == 0U) && (yaml_backup == 0U) && (version_backup == 0U))
     {
         fr = FR_OK;
         goto done;
     }
     fr = HttpFile_Exists(ctx, HTTP_FILE_MODBUS_SD_PATH, &active, &active_size);
-    if (fr != FR_OK) { goto done; }
+    if (fr != FR_OK)
+    {
+        goto done;
+    }
 
     if ((marker != 0U) || (active == 0U) || (active_size == 0U))
     {
@@ -1492,30 +1584,48 @@ FRESULT HttpFile_RecoverModbusYml(HttpFile_Context_t *ctx)
             if (active != 0U)
             {
                 fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_MODBUS_SD_PATH);
-                if (fr != FR_OK) { goto done; }
+                if (fr != FR_OK)
+                {
+                    goto done;
+                }
             }
             fr = SdFile_Rename(ctx->storage, HTTP_FILE_MODBUS_BAK_PATH, HTTP_FILE_MODBUS_SD_PATH);
-            if (fr != FR_OK) { goto done; }
+            if (fr != FR_OK)
+            {
+                goto done;
+            }
         }
         /* Restore old version if we can establish the old YAML was restored;
          * otherwise discard uncertain metadata and force a later refresh. */
         fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_MODBUS_VER_PATH);
-        if (fr != FR_OK) { goto done; }
+        if (fr != FR_OK)
+        {
+            goto done;
+        }
         if ((yaml_backup != 0U) && (version_backup != 0U))
         {
             fr = SdFile_Rename(ctx->storage, HTTP_FILE_VERSION_BAK_PATH, HTTP_FILE_MODBUS_VER_PATH);
-            if (fr != FR_OK) { goto done; }
+            if (fr != FR_OK)
+            {
+                goto done;
+            }
             version_backup = 0U;
         }
         if (version_backup != 0U)
         {
             fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_VERSION_BAK_PATH);
-            if (fr != FR_OK) { goto done; }
+            if (fr != FR_OK)
+            {
+                goto done;
+            }
         }
         if (marker != 0U)
         {
             fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_VERSION_TMP_PATH);
-            if (fr != FR_OK) { goto done; }
+            if (fr != FR_OK)
+            {
+                goto done;
+            }
         }
     }
     else
@@ -1523,9 +1633,15 @@ FRESULT HttpFile_RecoverModbusYml(HttpFile_Context_t *ctx)
         /* VTP is absent and the active YAML exists: commit reached its
          * rename point; finish removing backups left by interrupted cleanup. */
         fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_MODBUS_BAK_PATH);
-        if (fr != FR_OK) { goto done; }
+        if (fr != FR_OK)
+        {
+            goto done;
+        }
         fr = HttpFile_DeleteIfPresent(ctx, HTTP_FILE_VERSION_BAK_PATH);
-        if (fr != FR_OK) { goto done; }
+        if (fr != FR_OK)
+        {
+            goto done;
+        }
     }
     fr = FR_OK;
 done:
@@ -1548,7 +1664,10 @@ static FRESULT HttpFile_SaveModbusVersion(HttpFile_Context_t *ctx)
         return FR_INVALID_PARAMETER;
     }
     fr = SdFile_Open(ctx->storage, HTTP_FILE_VERSION_TMP_PATH, FA_CREATE_ALWAYS | FA_WRITE, &file_id);
-    if (fr != FR_OK) { return fr; }
+    if (fr != FR_OK)
+    {
+        return fr;
+    }
     fr = SdFile_Write(ctx->storage, file_id, buffer, (uint32_t)length, &written);
     if ((fr == FR_OK) && (written == (uint32_t)length))
     {
@@ -1577,7 +1696,11 @@ HttpFile_Result_t HttpFile_CommitModbusYml(HttpFile_Context_t *ctx, uint8_t vali
     {
         return HTTP_FILE_RESULT_FAILED;
     }
-    if ((validated == 0U) || (ctx->Staged == 0U) || (ctx->Operation != HTTP_FILE_OPERATION_DOWNLOAD_MODBUS) || (ctx->FileOpen != 0U) || (ctx->Busy != 0U))
+    if ((validated == 0U) ||
+        (ctx->Staged == 0U) ||
+        (ctx->Operation != HTTP_FILE_OPERATION_DOWNLOAD_MODBUS) ||
+        (ctx->FileOpen != 0U) ||
+        (ctx->Busy != 0U))
     {
         ctx->LastError = HTTP_FILE_ERROR_VALIDATION_REQUIRED;
         return HTTP_FILE_RESULT_FAILED;
@@ -1599,9 +1722,15 @@ HttpFile_Result_t HttpFile_CommitModbusYml(HttpFile_Context_t *ctx, uint8_t vali
         return ctx->Result;
     }
     fr = HttpFile_Exists(ctx, HTTP_FILE_MODBUS_SD_PATH, &active, NULL);
-    if (fr != FR_OK) { goto failed; }
+    if (fr != FR_OK)
+    {
+        goto failed;
+    }
     fr = HttpFile_Exists(ctx, HTTP_FILE_MODBUS_VER_PATH, &version, NULL);
-    if (fr != FR_OK) { goto failed; }
+    if (fr != FR_OK)
+    {
+        goto failed;
+    }
     fr = HttpFile_SaveModbusVersion(ctx);
     if (fr != FR_OK)
     {
@@ -1611,15 +1740,24 @@ HttpFile_Result_t HttpFile_CommitModbusYml(HttpFile_Context_t *ctx, uint8_t vali
     if (active != 0U)
     {
         fr = SdFile_Rename(ctx->storage, HTTP_FILE_MODBUS_SD_PATH, HTTP_FILE_MODBUS_BAK_PATH);
-        if (fr != FR_OK) { goto failed; }
+        if (fr != FR_OK)
+        {
+            goto failed;
+        }
     }
     if (version != 0U)
     {
         fr = SdFile_Rename(ctx->storage, HTTP_FILE_MODBUS_VER_PATH, HTTP_FILE_VERSION_BAK_PATH);
-        if (fr != FR_OK) { goto failed; }
+        if (fr != FR_OK)
+        {
+            goto failed;
+        }
     }
     fr = SdFile_Rename(ctx->storage, HTTP_FILE_MODBUS_TEMP_PATH, HTTP_FILE_MODBUS_SD_PATH);
-    if (fr != FR_OK) { goto failed; }
+    if (fr != FR_OK)
+    {
+        goto failed;
+    }
     fr = SdFile_Rename(ctx->storage, HTTP_FILE_VERSION_TMP_PATH, HTTP_FILE_MODBUS_VER_PATH);
     if (fr != FR_OK)
     {

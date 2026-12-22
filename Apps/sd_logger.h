@@ -21,18 +21,13 @@ extern "C"
 #include "prom_remote_write_tst.h"
 #include "cmsis_os2.h"
 
-/* NEW: 0 = post-transmission logger; 1 = original retained-history logger. */
-#ifndef PROM_LOG_ENABLE_LEGACY
-#define PROM_LOG_ENABLE_LEGACY 0
-#endif
-/* Maximum number of transmitted snapshots waiting for the SD task. */
+#include "FreeRTOS.h"
+#include "queue.h"
+
+/* History FIFO depth and maximum number of 1024-byte records. */
 #ifndef PROM_LOG_QUEUE_DEPTH
 #define PROM_LOG_QUEUE_DEPTH 8U
 #endif
-#if !PROM_LOG_ENABLE_LEGACY
-#include "FreeRTOS.h"
-#endif
-/* 10 hours of history at one complete snapshot every 5 seconds. */
 #define PROM_LOG_CAPACITY_ROWS       4000000U
 
 /* Every physical SD record occupies a fixed slot for direct random access. */
@@ -47,114 +42,16 @@ typedef enum
     PROM_LOG_CRC_ERROR,
     PROM_LOG_PARSE_ERROR,
     PROM_LOG_ROW_NOT_FOUND,
-    PROM_LOG_ROW_TOO_LONG
-#if 1 /* Persistent history also uses the queue results. */
-    /* Additional results used only by the post-transmission logger. */
-    , PROM_LOG_QUEUE_FULL
-    , PROM_LOG_QUEUE_EMPTY
-    , PROM_LOG_STORAGE_FULL
-    , PROM_LOG_NOT_DRAINED
-#endif
+    PROM_LOG_ROW_TOO_LONG,
+    PROM_LOG_QUEUE_FULL,
+    PROM_LOG_QUEUE_EMPTY,
+    PROM_LOG_STORAGE_FULL,
+    PROM_LOG_NOT_DRAINED
 } PromLog_Result_t;
 
-#if 0 /* Original logger declarations retained for reference. */
-/*
- * Small persistent queue state stored in STM32 Backup SRAM.
- * The inverse values help detect incomplete/corrupted retained writes.
- */
-typedef struct
-{
-    uint32_t magic;                  /* Identifies an initialized logger state. */
-    uint32_t write_sequence;         /* Next logical row sequence to write. */
-    uint32_t unsent_sequence;        /* Oldest logical row still waiting to send. */
-    uint32_t write_sequence_inv;     /* Bitwise inverse used for integrity checking. */
-    uint32_t unsent_sequence_inv;    /* Bitwise inverse used for integrity checking. */
-    uint32_t reserved[3];            /* Keeps the retained state at a cache-line-friendly size. */
-} PromLog_BackupState_t;
-
-#if PROM_LOG_ENABLE_LEGACY
-/* Clear retained Backup SRAM logger state and leave it invalid. */
-void PromLog_ClearBackupState(volatile PromLog_BackupState_t *backup);
-
-/* Mount/prepare the SD log and restore queue state. */
-PromLog_Result_t PromLog_Init(FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup);
-/* Append one complete timestamp + 27-metric snapshot to the ring. */
-PromLog_Result_t PromLog_Append(CRC_HandleTypeDef *hcrc, volatile PromLog_BackupState_t *backup, uint64_t timestamp_ms, const PromRW_SungrowMetrics_t *metrics, uint32_t *sequence_written);
-/* Read and CRC-validate one logical row for transmission/retry. */
-PromLog_Result_t PromLog_Read(CRC_HandleTypeDef *hcrc, uint32_t sequence, uint64_t *timestamp_ms, PromRW_SungrowMetrics_t *metrics);
-/* Read the oldest pending rows with one file-open operation. */
-PromLog_Result_t PromLog_ReadPendingChunk(CRC_HandleTypeDef *hcrc, const volatile PromLog_BackupState_t *backup, PromRW_SungrowSample_t *rows, uint32_t max_rows, uint32_t *start_sequence, uint32_t *rows_read);
-
-/* Returns nonzero while at least one row is still unsent. */
-uint8_t PromLog_HasPending(const volatile PromLog_BackupState_t *backup);
-/* Returns the oldest unsent logical sequence number. */
-uint32_t PromLog_GetUnsentSequence(const volatile PromLog_BackupState_t *backup);
-
-/* Confirms a complete history chunk and advances the persistent retry pointer once. */
-PromLog_Result_t PromLog_MarkSentCount(volatile PromLog_BackupState_t *backup, uint32_t start_sequence, uint32_t count);
-/* Confirms one complete row and advances the persistent retry pointer. */
-PromLog_Result_t PromLog_MarkSent(volatile PromLog_BackupState_t *backup, uint32_t sequence);
-/* Skips one corrupt/unrecoverable pending row. */
-PromLog_Result_t PromLog_SkipPending(volatile PromLog_BackupState_t *backup);
-/* Clear the history in case of any error found */
-PromLog_Result_t PromLog_ResetStorage(volatile PromLog_BackupState_t *backup);
-
-#else
-#if 0 /* Previous context-free API retained for reference. */
-/* NEW: initialize once before starting producer tasks (no SD I/O here).
- * fs, drive_path and hcrc must remain valid for the lifetime of the logger.
- * Existing log paths are on drive 0:, as in the original implementation.
- */
-PromLog_Result_t PromLog_TxInit(FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc);
-/* Nonblocking task-context submission; copies the transmitted snapshot. */
-PromLog_Result_t PromLog_TxSubmit(uint64_t timestamp_ms, const PromRW_SungrowMetrics_t *metrics);
-/* SD task only. Wait for one queued snapshot and write it. */
-PromLog_Result_t PromLog_TxProcess(TickType_t wait_ticks);
-#endif
-
-/* Caller-owned persistent context. Initialize to zero before first use.
- * Only the SD task changes mounted; the queue handle and peripheral references
- * remain unchanged after initialization. The context must outlive both tasks.
- * No module-global or function-local static data is allocated in this mode.
- */
-#include "queue.h"
-typedef struct
-{
-    QueueHandle_t queue;
-    FATFS *fs;
-    const TCHAR *drive_path;
-    CRC_HandleTypeDef *hcrc;
-    uint8_t mounted;
-} PromLog_Context_t;
-
-/* Temporary SD task workspace; declare locally in the SD task, not globally.
- * Word alignment preserves the original hardware CRC buffer requirement.
- * SD driver DMA/cache requirements must also be satisfied by the caller.
- */
-typedef struct
-{
-    PromRW_SungrowSample_t sample;
-    uint32_t row_words[PROM_LOG_SLOT_SIZE / sizeof(uint32_t)];
-} PromLog_Workspace_t;
-
-/* Initialize a zeroed caller-owned context before starting the tasks.
- * Allocates one FreeRTOS queue; does not mount or access the card.
- */
-PromLog_Result_t PromLog_TxInit(PromLog_Context_t *ctx, FATFS *fs, const TCHAR *drive_path, CRC_HandleTypeDef *hcrc);
-/* Submit an existing complete snapshot by pointer; the queue copies it.
- * Task context only, nonblocking. No extra sample is allocated here.
- */
-PromLog_Result_t PromLog_TxSubmit(const PromLog_Context_t *ctx, const PromRW_SungrowSample_t *sample);
-/* SD task only. Receive and write one snapshot using caller-owned workspace. */
-PromLog_Result_t PromLog_TxProcess(PromLog_Context_t *ctx, PromLog_Workspace_t *workspace, TickType_t wait_ticks);
-#endif /* PROM_LOG_ENABLE_LEGACY */
-#endif
-
-
-/* Persistent history implementation. The old circular and post-success modes
- * above are retained but are no longer selectable in this build. */
-#include "FreeRTOS.h"
-#include "queue.h"
+/* --------------------------------------------------------------------------
+ * Persistent history: types and shared context
+ * -------------------------------------------------------------------------- */
 
 /* One retained 32-byte state. Invalid counters are rebuilt from LOG.CSV.
  * Reserved words preserve the existing retained counter layout. */
@@ -229,6 +126,10 @@ typedef struct
     uint32_t row_words[PROM_LOG_SLOT_SIZE / sizeof(uint32_t)];
     uint8_t command_pending;
 } PromLog_Workspace_t;
+
+/* --------------------------------------------------------------------------
+ * NetApp state machine
+ * -------------------------------------------------------------------------- */
 
 typedef enum
 {

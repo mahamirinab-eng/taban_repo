@@ -111,6 +111,7 @@ struct netconn;
  * There is no full-body buffer. No field may be shared by active callers. */
 typedef struct
 {
+    /* Per-task resources and staging transaction. */
     SdFile_Client_t *storage;
     struct netconn *connection;
     uint32_t File;
@@ -121,6 +122,8 @@ typedef struct
     char ServerIp[HTTP_FILE_SERVER_IP_SIZE];
     char RemotePath[HTTP_FILE_REMOTE_PATH_SIZE];
     char TempPath[HTTP_FILE_SD_PATH_SIZE];
+
+    /* Incremental HTTP framing. */
     char Header[HTTP_FILE_HEADER_BUFFER_SIZE];
     uint16_t HeaderLength;
     uint8_t HeaderComplete;
@@ -133,6 +136,8 @@ typedef struct
     uint8_t TransferComplete;
     uint8_t DebugPreview[HTTP_FILE_DEBUG_PREVIEW_SIZE];
     uint16_t DebugPreviewLength;
+
+    /* Request parameters and server metadata. */
     uint16_t Port;
     uint32_t MaxBytes;
     HttpFile_Operation_t Operation;
@@ -142,6 +147,8 @@ typedef struct
     uint8_t ServerETagValid;
     uint8_t ServerDateValid;
     uint8_t ServerLengthValid;
+
+    /* Live debugger status and counters. */
     volatile uint8_t Busy;
     volatile HttpFile_Result_t Result;
     volatile HttpFile_Error_t LastError;
@@ -151,6 +158,8 @@ typedef struct
     volatile FRESULT LastFatFsResult;
     volatile err_t LastTcpError;
 } HttpFile_Context_t;
+
+/* Public application interface. */
 
 /* Initialize once with an initialized SD client (one owner task only). */
 void HttpFile_Init(HttpFile_Context_t *ctx, SdFile_Client_t *storage);
