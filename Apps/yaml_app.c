@@ -361,9 +361,6 @@ typedef struct
     uint8_t root_seen;
     uint8_t in_module;
     uint8_t in_metric;
-    uint8_t in_workarounds;
-    uint8_t in_metrics;
-    uint8_t in_labels;
     uint8_t label_count;
     char label_keys[YAML_VALIDATION_MAX_LABELS][YAML_VALIDATION_LABEL_KEY_BYTES];
 } YamlVal_State_t;
@@ -654,7 +651,6 @@ static YamlApp_CheckError_t YamlVal_EndMetric(YamlVal_State_t *parser, YamlApp_V
     report->metric_count++;
     parser->module_metrics++;
     parser->in_metric = 0U;
-    parser->in_labels = 0U;
     return YAML_CHECK_NONE;
 }
 
@@ -683,8 +679,6 @@ static YamlApp_CheckError_t YamlVal_EndModule(YamlVal_State_t *parser, YamlApp_V
     }
     report->module_count++;
     parser->in_module = 0U;
-    parser->in_metrics = 0U;
-    parser->in_workarounds = 0U;
     return YAML_CHECK_NONE;
 }
 
@@ -701,16 +695,12 @@ static YamlApp_CheckError_t YamlVal_ModuleField(YamlVal_State_t *parser, char *k
             return YAML_CHECK_SYNTAX;
         }
         bit = (!strcmp(key, "metrics")) ? YV_METRICS : YV_WORKAROUNDS;
-        parser->in_metrics = (uint8_t)(bit == YV_METRICS);
-        parser->in_workarounds = (uint8_t)(bit == YV_WORKAROUNDS);
         return YamlVal_Once(&parser->module_fields, bit);
     }
     if (YamlVal_Scalar(&value, 0U) == 0U)
     {
         return YAML_CHECK_INVALID_VALUE;
     }
-    parser->in_workarounds = 0U;
-    parser->in_metrics = 0U;
     if (!strcmp(key, "protocol"))
     {
         bit = YV_PROTOCOL;
@@ -798,14 +788,12 @@ static YamlApp_CheckError_t YamlVal_MetricField(YamlVal_State_t *parser, char *k
 {
     uint32_t bit;
     uint8_t valid = 0U;
-    parser->in_labels = 0U;
     if (!strcmp(key, "labels"))
     {
         if (*value != '\0')
         {
             return YAML_CHECK_SYNTAX;
         }
-        parser->in_labels = 1U;
         return YamlVal_Once(&parser->metric_fields, YV_LABELS);
     }
     if ((*value == '\0') || (YamlVal_Scalar(&value, (uint8_t)(!strcmp(key, "help"))) == 0U))
@@ -879,119 +867,309 @@ static YamlApp_CheckError_t YamlVal_Label(YamlVal_State_t *parser, char *key, ch
     return YAML_CHECK_NONE;
 }
 
-/* Dispatch one line according to its indentation and current container.
- * This schema uses two spaces per block indentation; blank/comment-only
- * lines can be at any indentation. Module and metric items start with name. */
-static YamlApp_CheckError_t YamlVal_Line(YamlVal_State_t *parser, YamlApp_ValidationReport_t *report, char *line)
+/* Each frame describes one block collection. A child collection learns its
+ * indentation from its first entry. Sequence item mappings learn theirs
+ * from the column of the key after the dash.
+ *
+ * Maximum schema depth:
+ * root -> modules -> module -> metrics -> metric -> labels.
+ * Workarounds are a mapping directly inside a module.
+ */
+typedef enum
 {
-    char *key, *value, *s = line;
-    size_t indent = 0U;
-    YamlApp_CheckError_t error;
-    YamlVal_Comment(line);
-    while (*s == ' ')
+    YV_ROOT_MAP = 0,
+    YV_MODULE_LIST,
+    YV_MODULE_MAP,
+    YV_WORKAROUND_MAP,
+    YV_METRIC_LIST,
+    YV_METRIC_MAP,
+    YV_LABEL_MAP
+} YamlVal_Block_t;
+
+#define YV_MAX_DEPTH 6U
+#define YV_INDENT_UNKNOWN UINT16_MAX
+
+typedef struct
+{
+    YamlVal_Block_t block;
+    uint16_t indent;
+} YamlVal_Frame_t;
+
+typedef struct
+{
+    YamlVal_Frame_t frames[YV_MAX_DEPTH];
+    uint8_t depth;
+} YamlVal_Layout_t;
+
+static uint8_t YamlVal_IsSequence(YamlVal_Block_t block)
+{
+    return (uint8_t)((block == YV_MODULE_LIST) || (block == YV_METRIC_LIST));
+}
+
+static YamlApp_CheckError_t YamlVal_Push(YamlVal_Layout_t *layout, YamlVal_Block_t block, uint16_t indent)
+{
+    YamlVal_Frame_t *frame;
+
+    if (layout->depth >= YV_MAX_DEPTH)
     {
-        indent++;
-        s++;
+        return YAML_CHECK_INDENTATION;
     }
-    if (*s == '\0')
+
+    frame = &layout->frames[layout->depth++];
+    frame->block = block;
+    frame->indent = indent;
+    return YAML_CHECK_NONE;
+}
+
+/* Closing an item validates all of its required fields before its parent
+ * can accept another item. Empty optional labels/workarounds remain allowed
+ * because the server's YAML uses comment-only labels sections. */
+static YamlApp_CheckError_t YamlVal_Pop(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlApp_ValidationReport_t *report)
+{
+    YamlVal_Block_t block = layout->frames[--layout->depth].block;
+
+    if (block == YV_METRIC_MAP)
     {
-        return YAML_CHECK_NONE;
+        return YamlVal_EndMetric(parser, report);
     }
-    if (indent == 0U)
+
+    if (block == YV_MODULE_MAP)
     {
-        if (parser->root_seen != 0U)
+        return YamlVal_EndModule(parser, report);
+    }
+
+    return YAML_CHECK_NONE;
+}
+
+/* Find the collection to which the current line belongs.
+ * A mapping's children must be farther right than the parent key.
+ * A block sequence may also align its dashes with its parent key.
+ * Once the first entry fixes a column, siblings must match that column.
+ */
+static YamlApp_CheckError_t YamlVal_ResolveBlock(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlApp_ValidationReport_t *report, uint16_t indent, uint8_t is_item)
+{
+    while (layout->depth != 0U)
+    {
+        YamlVal_Frame_t *frame = &layout->frames[layout->depth - 1U];
+        uint8_t sequence = YamlVal_IsSequence(frame->block);
+        uint16_t parent_indent = 0U;
+        YamlApp_CheckError_t error;
+
+        if (layout->depth > 1U)
         {
-            return YAML_CHECK_DUPLICATE_KEY;
+            parent_indent = layout->frames[layout->depth - 2U].indent;
         }
-        if ((YamlVal_Split(s, &key, &value) == 0U) || strcmp(key, "modules") || (*value != '\0'))
+
+        if (frame->indent == YV_INDENT_UNKNOWN)
         {
-            return YAML_CHECK_SYNTAX;
+            if ((layout->depth == 1U) || (indent > parent_indent) ||
+                ((indent == parent_indent) && (sequence != 0U) && (is_item != 0U)))
+            {
+                frame->indent = indent;
+            }
         }
-        parser->root_seen = 1U;
-        return YAML_CHECK_NONE;
-    }
-    if (parser->root_seen == 0U)
-    {
-        return YAML_CHECK_MISSING_FIELD;
-    }
-    if ((indent == 2U) && (s[0] == '-') && (s[1] == ' '))
-    {
-        error = YamlVal_EndModule(parser, report);
+
+        if (frame->indent != YV_INDENT_UNKNOWN)
+        {
+            if ((indent > frame->indent) ||
+                ((indent < frame->indent) &&
+                 ((layout->depth == 1U) || (indent > parent_indent))))
+            {
+                /* A dedent must land on an existing ancestor column. */
+                return YAML_CHECK_INDENTATION;
+            }
+
+            if (indent == frame->indent)
+            {
+                if (sequence == is_item)
+                {
+                    return YAML_CHECK_NONE;
+                }
+
+                /* An indentless sequence can end at its parent's column
+                 * when the next mapping key is encountered. */
+                if ((sequence == 0U) || (layout->depth == 1U) || (indent != parent_indent))
+                {
+                    return YAML_CHECK_INDENTATION;
+                }
+            }
+        }
+
+        error = YamlVal_Pop(layout, parser, report);
         if (error != YAML_CHECK_NONE)
         {
             return error;
         }
-        if ((YamlVal_Split(s + 2U, &key, &value) == 0U) || strcmp(key, "name") || (YamlVal_Scalar(&value, 0U) == 0U))
-        {
-            return YAML_CHECK_SYNTAX;
-        }
+    }
+
+    return YAML_CHECK_INDENTATION;
+}
+
+/* A list item begins with the name key as in the existing server schema.
+ * Reset only the current schema state; the layout stack is independent. */
+static YamlApp_CheckError_t YamlVal_StartItem(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlVal_Block_t block, char *key, char *value, uint16_t key_indent)
+{
+    if (strcmp(key, "name") || (YamlVal_Scalar(&value, 0U) == 0U))
+    {
+        return (block == YV_MODULE_LIST) ? YAML_CHECK_SYNTAX : YAML_CHECK_INVALID_VALUE;
+    }
+
+    if (block == YV_MODULE_LIST)
+    {
         memset(parser, 0, sizeof(*parser));
         parser->root_seen = 1U;
         parser->in_module = 1U;
         parser->module_fields = YV_MODULE_NAME;
+        return YamlVal_Push(layout, YV_MODULE_MAP, key_indent);
+    }
+
+    if (YamlVal_Name(value, 1U) == 0U)
+    {
+        return YAML_CHECK_INVALID_VALUE;
+    }
+
+    parser->in_metric = 1U;
+    parser->metric_fields = YV_METRIC_NAME;
+    parser->label_count = 0U;
+    return YamlVal_Push(layout, YV_METRIC_MAP, key_indent);
+}
+
+static YamlApp_CheckError_t YamlVal_MappingField(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlVal_Block_t block, char *key, char *value)
+{
+    YamlApp_CheckError_t error;
+
+    switch (block)
+    {
+        case YV_ROOT_MAP:
+            if (parser->root_seen != 0U)
+            {
+                return YAML_CHECK_DUPLICATE_KEY;
+            }
+            if (strcmp(key, "modules") || (*value != '\0'))
+            {
+                return YAML_CHECK_SYNTAX;
+            }
+            parser->root_seen = 1U;
+            return YamlVal_Push(layout, YV_MODULE_LIST, YV_INDENT_UNKNOWN);
+
+        case YV_MODULE_MAP:
+            if (!strcmp(key, "name"))
+            {
+                return YAML_CHECK_DUPLICATE_KEY;
+            }
+            error = YamlVal_ModuleField(parser, key, value);
+            if (error != YAML_CHECK_NONE)
+            {
+                return error;
+            }
+            if (!strcmp(key, "metrics"))
+            {
+                return YamlVal_Push(layout, YV_METRIC_LIST, YV_INDENT_UNKNOWN);
+            }
+            if (!strcmp(key, "workarounds"))
+            {
+                return YamlVal_Push(layout, YV_WORKAROUND_MAP, YV_INDENT_UNKNOWN);
+            }
+            return YAML_CHECK_NONE;
+
+        case YV_METRIC_MAP:
+            if (!strcmp(key, "name"))
+            {
+                return YAML_CHECK_DUPLICATE_KEY;
+            }
+            error = YamlVal_MetricField(parser, key, value);
+            if (error != YAML_CHECK_NONE)
+            {
+                return error;
+            }
+            if (!strcmp(key, "labels"))
+            {
+                return YamlVal_Push(layout, YV_LABEL_MAP, YV_INDENT_UNKNOWN);
+            }
+            return YAML_CHECK_NONE;
+
+        case YV_WORKAROUND_MAP:
+            return YamlVal_Workaround(parser, key, value);
+
+        case YV_LABEL_MAP:
+            return YamlVal_Label(parser, key, value);
+
+        default:
+            return YAML_CHECK_INDENTATION;
+    }
+}
+
+/* Tokenize one complete line, resolve its parent using the actual columns,
+ * then dispatch the extracted key/value to the existing schema validators. */
+static YamlApp_CheckError_t YamlVal_Line(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlApp_ValidationReport_t *report, char *line)
+{
+    char *key, *value, *s = line;
+    uint16_t indent;
+    uint8_t is_item;
+    YamlVal_Block_t block;
+    YamlApp_CheckError_t error;
+
+    YamlVal_Comment(line);
+    while (*s == ' ')
+    {
+        s++;
+    }
+
+    if (*s == '\0')
+    {
         return YAML_CHECK_NONE;
     }
-    if (parser->in_module == 0U)
+
+    indent = (uint16_t)(s - line);
+    is_item = (uint8_t)((s[0] == '-') && (s[1] == ' '));
+
+    error = YamlVal_ResolveBlock(layout, parser, report, indent, is_item);
+    if (error != YAML_CHECK_NONE)
     {
-        return YAML_CHECK_INDENTATION;
+        return error;
     }
-    if (indent == 4U)
+
+    block = layout->frames[layout->depth - 1U].block;
+
+    if (is_item != 0U)
     {
-        error = YamlVal_EndMetric(parser, report);
-        if (error != YAML_CHECK_NONE)
+        s++;
+        while (*s == ' ')
         {
-            return error;
+            s++;
         }
-        if (YamlVal_Split(s, &key, &value) == 0U)
-        {
-            return YAML_CHECK_SYNTAX;
-        }
-        if (!strcmp(key, "name"))
-        {
-            return YAML_CHECK_DUPLICATE_KEY;
-        }
-        return YamlVal_ModuleField(parser, key, value);
     }
-    if ((indent == 6U) && (parser->in_metrics != 0U) && (s[0] == '-') && (s[1] == ' '))
-    {
-        error = YamlVal_EndMetric(parser, report);
-        if (error != YAML_CHECK_NONE)
-        {
-            return error;
-        }
-        if ((YamlVal_Split(s + 2U, &key, &value) == 0U) ||
-            strcmp(key, "name") ||
-            (YamlVal_Scalar(&value, 0U) == 0U) ||
-            (YamlVal_Name(value, 1U) == 0U))
-        {
-            return YAML_CHECK_INVALID_VALUE;
-        }
-        parser->in_metric = 1U;
-        parser->metric_fields = YV_METRIC_NAME;
-        parser->label_count = 0U;
-        return YAML_CHECK_NONE;
-    }
+
     if (YamlVal_Split(s, &key, &value) == 0U)
     {
         return YAML_CHECK_SYNTAX;
     }
-    if ((indent == 6U) && (parser->in_workarounds != 0U))
+
+    if (is_item != 0U)
     {
-        return YamlVal_Workaround(parser, key, value);
+        return YamlVal_StartItem(layout, parser, block, key, value, (uint16_t)(key - line));
     }
-    if ((indent == 8U) && (parser->in_metric != 0U))
+
+    return YamlVal_MappingField(layout, parser, block, key, value);
+}
+
+static YamlApp_CheckError_t YamlVal_Finish(YamlVal_Layout_t *layout, YamlVal_State_t *parser, YamlApp_ValidationReport_t *report)
+{
+    while (layout->depth != 0U)
     {
-        if (!strcmp(key, "name"))
+        YamlApp_CheckError_t error = YamlVal_Pop(layout, parser, report);
+        if (error != YAML_CHECK_NONE)
         {
-            return YAML_CHECK_DUPLICATE_KEY;
+            return error;
         }
-        return YamlVal_MetricField(parser, key, value);
     }
-    if ((indent == 10U) && (parser->in_metric != 0U) && (parser->in_labels != 0U))
+
+    if ((parser->root_seen == 0U) || (report->module_count == 0U))
     {
-        return YamlVal_Label(parser, key, value);
+        return YAML_CHECK_EMPTY;
     }
-    return YAML_CHECK_INDENTATION;
+
+    return YAML_CHECK_NONE;
 }
 
 /* Never use FatFs directly in YmalTask. Read one sector at a time through the
@@ -1001,6 +1179,7 @@ YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const 
 {
     YamlApp_ValidationReport_t *report = (YamlApp_ValidationReport_t *)argument;
     YamlVal_State_t parser = {0};
+    YamlVal_Layout_t layout = {.frames = {{YV_ROOT_MAP, YV_INDENT_UNKNOWN}}, .depth = 1U};
     uint8_t block[SD_FILE_BLOCK_BYTES];
     char line[YAML_VALIDATION_LINE_BYTES];
     uint32_t file_id = 0U, count, i;
@@ -1080,7 +1259,7 @@ YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const 
             if (c == '\n')
             {
                 line[used] = '\0';
-                error = YamlVal_Line(&parser, report, line);
+                error = YamlVal_Line(&layout, &parser, report, line);
                 if (error != YAML_CHECK_NONE)
                 {
                     break;
@@ -1126,17 +1305,13 @@ YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const 
             if (used != 0U)
             {
                 line[used] = '\0';
-                error = YamlVal_Line(&parser, report, line);
+                error = YamlVal_Line(&layout, &parser, report, line);
                 if (error != YAML_CHECK_NONE)
                 {
                     break;
                 }
             }
-            error = YamlVal_EndModule(&parser, report);
-            if ((error == YAML_CHECK_NONE) && ((parser.root_seen == 0U) || (report->module_count == 0U)))
-            {
-                error = YAML_CHECK_EMPTY;
-            }
+            error = YamlVal_Finish(&layout, &parser, report);
             break;
         }
     }

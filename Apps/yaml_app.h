@@ -44,7 +44,7 @@ typedef enum
     YAML_VALIDATION_IO_ERROR
 } YamlApp_Validation_t;
 
-/* Streaming schema validator for the supported modbus.yml block format.
+/* Streaming schema validator with dynamic indentation for modbus.yml.
  * These are line/label limits, not limits on YAML file size or metric count. */
 #define YAML_VALIDATION_LINE_BYTES 512U
 #define YAML_VALIDATION_MAX_LABELS 16U
