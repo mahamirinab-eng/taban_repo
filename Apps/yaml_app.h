@@ -50,6 +50,18 @@ typedef enum
 #define YAML_VALIDATION_MAX_LABELS 16U
 #define YAML_VALIDATION_LABEL_KEY_BYTES 32U
 
+/* Project baud-rate policy; the actual selected UART clock and BRR must
+ * still be checked when applying the runtime configuration. */
+#ifndef YAML_VALIDATION_MIN_BAUDRATE
+#define YAML_VALIDATION_MIN_BAUDRATE 300U
+#endif
+#ifndef YAML_VALIDATION_MAX_BAUDRATE
+#define YAML_VALIDATION_MAX_BAUDRATE 115200U
+#endif
+#if (YAML_VALIDATION_MIN_BAUDRATE == 0U) || (YAML_VALIDATION_MIN_BAUDRATE > YAML_VALIDATION_MAX_BAUDRATE)
+#error "Invalid YAML baud-rate validation limits"
+#endif
+
 typedef enum
 {
     YAML_CHECK_NONE = 0,

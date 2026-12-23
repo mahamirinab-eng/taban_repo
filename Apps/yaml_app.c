@@ -660,7 +660,10 @@ static YamlApp_CheckError_t YamlVal_EndMetric(YamlVal_State_t *parser, YamlApp_V
 
 static YamlApp_CheckError_t YamlVal_EndModule(YamlVal_State_t *parser, YamlApp_ValidationReport_t *report)
 {
-    const uint32_t required = YV_MODULE_NAME | YV_PROTOCOL | YV_METRICS;
+    /* Every module must describe all four USART parameters and at least
+     * one valid metric, even when the server labels the protocol tcp/ip. */
+    const uint32_t required = YV_MODULE_NAME | YV_PROTOCOL | YV_DATABITS |
+                              YV_STOPBITS | YV_PARITY | YV_BAUDRATE | YV_METRICS;
     YamlApp_CheckError_t error = YamlVal_EndMetric(parser, report);
     if (error != YAML_CHECK_NONE)
     {
@@ -716,7 +719,8 @@ static YamlApp_CheckError_t YamlVal_ModuleField(YamlVal_State_t *parser, char *k
     else if (!strcmp(key, "databits"))
     {
         bit = YV_DATABITS;
-        valid = (uint8_t)((YamlVal_Uint(value, &n, NULL) != 0U) && (n >= 5U) && (n <= 8U));
+        /* Payload width; parity is additional when configuring STM32. */
+        valid = (uint8_t)((YamlVal_Uint(value, &n, NULL) != 0U) && ((n == 7U) || (n == 8U)));
     }
     else if (!strcmp(key, "stopbits"))
     {
@@ -728,9 +732,16 @@ static YamlApp_CheckError_t YamlVal_ModuleField(YamlVal_State_t *parser, char *k
         bit = YV_PARITY;
         valid = (uint8_t)((strlen(value) == 1U) && (strchr("NEO", *value) != NULL));
     }
-    else if (!strcmp(key, "baudrate") || !strcmp(key, "timeout"))
+    else if (!strcmp(key, "baudrate"))
     {
-        bit = (!strcmp(key, "baudrate")) ? YV_BAUDRATE : YV_TIMEOUT;
+        bit = YV_BAUDRATE;
+        valid = (uint8_t)((YamlVal_Uint(value, &n, NULL) != 0U) &&
+                          (n >= YAML_VALIDATION_MIN_BAUDRATE) &&
+                          (n <= YAML_VALIDATION_MAX_BAUDRATE));
+    }
+    else if (!strcmp(key, "timeout"))
+    {
+        bit = YV_TIMEOUT;
         valid = (uint8_t)((YamlVal_Uint(value, &n, NULL) != 0U) && (n > 0U));
     }
     else
