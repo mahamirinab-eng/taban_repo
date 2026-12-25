@@ -109,6 +109,198 @@ typedef enum
     YAML_CHECK_MEMORY              /* Validation workspace could not be allocated. */
 } YamlApp_CheckError_t;
 
+/* -------------------------------------------------------------------------
+ *  Extracted configuration (heap-allocated, one YamlApp_Extracted_t per file)
+ *
+ *  All `char *` fields inside this structure point into `string_pool`
+ *  owned by the same YamlApp_Extracted_t. Sub-arrays (labels, ranges,
+ *  values, retry lists, backoff list) live in the internal `sub_pool`.
+ *  Call YamlApp_ExtractedFree() to release the whole structure at once.
+ * ------------------------------------------------------------------------- */
+
+/* Key/value pair used for site labels and per-register labels. */
+typedef struct
+{
+    char *key;     /* Pool-owned string. */
+    char *value;   /* Pool-owned string. */
+} YamlApp_Label_t;
+
+/* Inclusive fault-code range. A single code is stored as {code, code}. */
+typedef struct
+{
+    uint32_t code_lo;
+    uint32_t code_hi;
+} YamlApp_CodeRange_t;
+
+/* One RS-485 port. Mirrors the fields checked by the YV_PORT scope. */
+typedef struct
+{
+    uint32_t  port;             /* Logical port identifier 1..6. */
+    uint32_t  baudrate;
+    uint32_t  data_bits;
+    uint32_t  stop_bits;
+    char     *parity;           /* "none" / "even" / "odd". Pool-owned. */
+    char     *name;             /* Optional, may be NULL. */
+    uint32_t  timeout_ms;
+    uint32_t  attempts;
+    uint32_t  frame_gap_ms;
+    uint32_t  retry_ms_count;   /* Number of delays in retry_ms[]. */
+    uint32_t *retry_ms;         /* Sub-pool array, or NULL. */
+} YamlApp_PortCfg_t;
+
+/* One inverter on a port. */
+typedef struct
+{
+    uint32_t  port_index;       /* Index into YamlApp_Extracted_t.ports. */
+    uint32_t  slave;            /* Modbus slave address 1..247. */
+    char     *map;              /* Referenced map name. */
+    char     *model;
+    char     *zone;
+    char     *device_no;        /* Raw scalar text. */
+} YamlApp_DeviceCfg_t;
+
+/* One named map definition. Map-level scalar config plus presence flags. */
+typedef struct
+{
+    char     *name;
+    uint32_t  fc;
+    uint32_t  base;
+    char     *word_order;
+
+    uint8_t   has_serial;
+    uint32_t  serial_register;
+    uint32_t  serial_count;
+    char     *serial_type;
+
+    uint8_t   has_work_state;
+    uint32_t  work_state_register;
+
+    uint8_t   has_fault;
+    uint32_t  fault_register;
+    uint32_t  fault_only_in_states_count;
+    uint32_t *fault_only_in_states;
+
+    uint8_t   has_phase_loss;
+    double    phase_low_v;
+    double    phase_high_v;
+
+    uint8_t   has_mppt;
+    char     *mppt_type;
+    double    mppt_voltage_scale;
+    double    mppt_current_scale;
+
+    uint8_t   has_strings;
+    char     *strings_type;
+    double    strings_scale;
+    uint32_t  strings_first;
+    uint32_t  strings_per_mppt;
+} YamlApp_MapCfg_t;
+
+/* One read group (from maps.<name>.reads). */
+typedef struct
+{
+    uint32_t  map_index;        /* Index into YamlApp_Extracted_t.maps. */
+    uint32_t  start;            /* Documented start address. */
+    uint32_t  count;            /* Register/bit count. */
+} YamlApp_ReadGroup_t;
+
+/* One metric definition (from maps.<name>.registers). */
+typedef struct
+{
+    uint32_t  map_index;
+    uint32_t  address;
+    char     *data_type;        /* "u16", "int32", etc. Pool-owned. */
+    double    scale;
+    char     *metric_name;
+    uint32_t  label_count;
+    YamlApp_Label_t *labels;    /* Sub-pool array, or NULL. */
+} YamlApp_RegisterDef_t;
+
+/* One MPPT block (from maps.<name>.mppt). */
+typedef struct
+{
+    uint32_t  map_index;
+    char     *type;
+    double    voltage_scale;
+    double    current_scale;
+    uint32_t  volts_count;
+    uint32_t *volts;            /* Sub-pool array. */
+    uint32_t  amps_count;
+    uint32_t *amps;             /* Sub-pool array. */
+} YamlApp_MpptCfg_t;
+
+/* One strings block (from maps.<name>.strings). */
+typedef struct
+{
+    uint32_t  map_index;
+    char     *type;
+    double    scale;
+    uint32_t  first;
+    uint32_t  per_mppt;
+} YamlApp_StringsCfg_t;
+
+/* One work-state mapping entry. */
+typedef struct
+{
+    uint32_t  map_index;
+    uint32_t  state_code;       /* Parsed key (hex or decimal). */
+    uint32_t  label_code;       /* Parsed value (numeric in schema 1). */
+} YamlApp_StateEntry_t;
+
+/* One fault mapping entry (name + one or more code ranges). */
+typedef struct
+{
+    uint32_t  map_index;
+    char     *name;
+    uint32_t  range_count;
+    YamlApp_CodeRange_t *ranges; /* Sub-pool array. */
+} YamlApp_FaultEntry_t;
+
+/* One invalid-value mapping entry (address + list of values). */
+typedef struct
+{
+    uint32_t  map_index;
+    uint32_t  address;
+    uint32_t  value_count;
+    uint32_t *values;            /* Sub-pool array. */
+} YamlApp_InvalidEntry_t;
+
+/* Full materialized configuration extracted from an accepted YAML file. */
+typedef struct
+{
+    /* Arrays produced from all collectors. */
+    YamlApp_PortCfg_t      *ports;      uint32_t port_count;
+    YamlApp_DeviceCfg_t    *devices;    uint32_t device_count;
+    YamlApp_MapCfg_t       *maps;       uint32_t map_count;
+    YamlApp_ReadGroup_t    *reads;      uint32_t read_count;
+    YamlApp_RegisterDef_t  *registers;  uint32_t register_count;
+    YamlApp_MpptCfg_t      *mppt;       uint32_t mppt_count;
+    YamlApp_StringsCfg_t   *strings;    uint32_t strings_count;
+    YamlApp_StateEntry_t   *states;     uint32_t state_count;
+    YamlApp_FaultEntry_t   *faults;     uint32_t fault_count;
+    YamlApp_InvalidEntry_t *invalid;    uint32_t invalid_count;
+
+    /* Site metadata. */
+    char     *site_plant_id;
+    char     *site_case_id;
+    char     *site_plant_name;
+    uint32_t  site_poll_interval_s;
+    uint32_t  site_label_count;
+    YamlApp_Label_t *site_labels;       /* Sub-pool array, or NULL. */
+
+    /* Network metadata. */
+    char     *net_dhcp;
+    char     *net_ntp;
+
+    /* Push metadata. */
+    char     *push_url;
+    char     *push_token;
+    uint32_t  push_timeout_ms;
+    uint32_t  push_backoff_ms_count;
+    uint32_t *push_backoff_ms;          /* Sub-pool array, or NULL. */
+
+} YamlApp_Extracted_t;
+
 typedef struct
 {
     volatile YamlApp_CheckError_t error; /* First failed check. */
@@ -125,6 +317,12 @@ typedef struct
     volatile uint32_t register_count;    /* Explicit rows under registers, excluding derived rows. */
     char section[24];                    /* Schema section for the current entry. */
     char key[48];                        /* Current field, truncated for display. */
+
+    /* Materialized configuration for the last VALID call, or NULL.
+     * Owned by the report until YamlApp_Publish adopts it (moving the
+     * pointer to ctx->extracted) or the next call to the validator
+     * frees it. */
+    YamlApp_Extracted_t *extracted;
 } YamlApp_ValidationReport_t;
 
 /* Optional runtime parser: read via SdFile_*, build a candidate without
@@ -157,6 +355,11 @@ typedef struct
     volatile uint32_t publication_count; /* Invocations of the optional publisher. */
     volatile uint32_t failure_count; /* Failed update attempts. */
     YamlApp_ValidationReport_t validation_report; /* Last validation details for Live Expressions. */
+
+    /* Currently published extraction, or NULL. Replaced by YamlApp_Publish
+     * on each newly validated file. Inspect via Live Expressions; the
+     * consumer task (Modbus) will later be handed a pointer. */
+    YamlApp_Extracted_t *extracted;
 } YamlApp_Context_t;
 
 /* Call before the scheduler; allocation of the depth-one reply queue only. */
@@ -164,10 +367,13 @@ BaseType_t YamlApp_Init(YamlApp_Context_t *ctx, SdService_Context_t *service);
 /* Override before starting the task. NULL explicitly disables validation. */
 void YamlApp_SetParser(YamlApp_Context_t *ctx, YamlApp_ValidateFn validate, YamlApp_PublishFn publish, void *argument);
 /* Default streaming schema validator; argument points to a report owned by
- * the caller. This is not a general-purpose YAML parser. */
+ * the caller. This is not a general-purpose YAML parser. On VALID the
+ * report gains an extracted configuration pointer. */
 YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const TCHAR *path, void *argument);
 /* The CubeMX task entry calls this blocking, never-returning application. */
 void YamlApp_Run(YamlApp_Context_t *ctx, osEventFlagsId_t events);
+/* Release an extracted configuration (arrays + string pool + struct). */
+void YamlApp_ExtractedFree(YamlApp_Extracted_t *ex);
 
 #ifdef __cplusplus
 }

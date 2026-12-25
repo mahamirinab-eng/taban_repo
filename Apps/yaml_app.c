@@ -16,7 +16,8 @@ BaseType_t YamlApp_Init(YamlApp_Context_t *ctx, SdService_Context_t *service)
     {
         return pdFAIL;
     }
-    memset(ctx, 0, sizeof(*ctx));
+      memset(ctx, 0, sizeof(*ctx));
+    ctx->extracted = NULL;
     if (SdFile_ClientInit(&ctx->storage, service->queue) != pdPASS)
     {
         return pdFAIL;
@@ -60,6 +61,13 @@ static void YamlApp_Publish(YamlApp_Context_t *ctx)
 {
     /* A valid file may exist without a registered runtime publisher. */
     ctx->configuration_valid = 1U;
+    /* Adopt any extraction produced by the validator. */
+    if (ctx->validation_report.extracted != NULL)
+    {
+        if (ctx->extracted != NULL) YamlApp_ExtractedFree(ctx->extracted);
+        ctx->extracted = ctx->validation_report.extracted;
+        ctx->validation_report.extracted = NULL;
+    }
     if (ctx->publish != NULL)
     {
         ctx->publish(ctx->parser_argument);
@@ -400,25 +408,140 @@ typedef struct
     Scope scope;
 } Location;
 
+/* Forward declaration for register labels (defined below). */
+struct RegLabelNode;
+
 typedef struct Span
 {
     struct Span *next;
     Location at;
-    uint32_t first, width;      /* Documented address and full register count. */
-    bool bit;                   /* A coil or discrete input is one bit. */
+    uint32_t first, width;
+    bool bit;
+    uint32_t ordinal;           /* Sequence number within its kind. */
+    /* Register metadata, populated only for YV_REGISTERS spans. */
+    const char *metric_name;
+    const char *data_type;
+    double scale;
+    uint32_t label_count;
+    struct RegLabelNode *labels;
 } Span;
 
 typedef struct MapInfo
 {
     struct MapInfo *next;
-    char *name;                  /* Points to the key owned by the map table. */
-    uint32_t fc, base;           /* Function code and documented address origin. */
-    Span *reads, *values;       /* Requests and the values they must cover. */
-    uint32_t volts, amps;       /* Channel counts in the two MPPT lists. */
-    Location mpptLocation;        /* Locate mismatched channel counts. */
+    char *name;
+    uint32_t fc, base;
+    Span *reads, *values;
+    uint32_t volts, amps;
+    Location mpptLocation;
     uint32_t stringsPerMppt;
-    Span *strings;              /* Extended after the MPPT count is known. */
+    Span *strings;
+
+    /* Extracted map metadata. */
+    uint32_t map_ordinal;
+    const char *word_order;
+    uint8_t has_serial;
+    uint32_t serial_register;
+    uint32_t serial_count;
+    const char *serial_type;
+    uint8_t has_work_state;
+    uint32_t work_state_register;
+    uint8_t has_fault;
+    uint32_t fault_register;
+    uint32_t fault_only_in_states_count;
+    const uint32_t *fault_only_in_states;
+    uint8_t has_phase_loss;
+    double phase_low_v;
+    double phase_high_v;
+    uint8_t has_mppt;
+    const char *mppt_type;
+    double mppt_voltage_scale;
+    double mppt_current_scale;
+    uint32_t mppt_volts_count;
+    const uint32_t *mppt_volts;
+    uint32_t mppt_amps_count;
+    const uint32_t *mppt_amps;
+    uint8_t has_strings;
+    const char *strings_type;
+    double strings_scale;
+    uint32_t strings_first;
+
+    /* Collector lists scoped to this map. */
+    struct StateNode *states;
+    struct FaultNode *faults;
+    struct InvalidNode *invalid;
 } MapInfo;
+
+/* -------------------------------------------------------------------------
+ *  Collector nodes. Populated during parsing in the same pass; consumed
+ *  by Extract_Materialize() on VALID. All allocations live in the page
+ *  chain and disappear with the Validator.
+ * ------------------------------------------------------------------------- */
+
+typedef struct PortNode
+{
+    struct PortNode *next;
+    uint32_t port_ordinal;      /* Index in output ports[]. */
+    uint32_t port;
+    uint32_t baudrate;
+    uint32_t data_bits;
+    uint32_t stop_bits;
+    const char *parity;
+    const char *name;
+    uint32_t timeout_ms;
+    uint32_t attempts;
+    uint32_t frame_gap_ms;
+    uint32_t retry_ms_count;
+    const uint32_t *retry_ms;
+} PortNode;
+
+typedef struct DeviceNode
+{
+    struct DeviceNode *next;
+    uint32_t device_ordinal;    /* Index in output devices[]. */
+    uint32_t port_ordinal;      /* Index in output ports[]. */
+    uint32_t slave;
+    const char *map;
+    const char *model;
+    const char *zone;
+    const char *device_no;
+} DeviceNode;
+
+typedef struct StateNode
+{
+    struct StateNode *next;
+    uint32_t state_ordinal;     /* Index in output states[]. */
+    uint32_t map_ordinal;
+    uint32_t state_code;
+    uint32_t label_code;
+} StateNode;
+
+typedef struct FaultNode
+{
+    struct FaultNode *next;
+    uint32_t fault_ordinal;     /* Index in output faults[]. */
+    uint32_t map_ordinal;
+    const char *name;
+    uint32_t range_count;
+    const uint32_t *ranges_flat; /* [lo0,hi0,lo1,hi1,...]. */
+} FaultNode;
+
+typedef struct InvalidNode
+{
+    struct InvalidNode *next;
+    uint32_t invalid_ordinal;   /* Index in output invalid[]. */
+    uint32_t map_ordinal;
+    uint32_t address;
+    uint32_t value_count;
+    const uint32_t *values;
+} InvalidNode;
+
+struct RegLabelNode
+{
+    struct RegLabelNode *next;
+    const char *key;
+    const char *value;
+};
 
 typedef struct Name
 {
@@ -447,16 +570,48 @@ typedef struct Page
 typedef struct
 {
     YamlApp_ValidationReport_t *report;
-    char entry[YAML_ENTRY_BYTES]; /* Reused as soon as an entry has been checked. */
+    char entry[YAML_ENTRY_BYTES];
     uint8_t block[SD_FILE_BLOCK_BYTES];
-    Frame frames[8];              /* Schema depth is bounded even for large files. */
+    Frame frames[8];
     unsigned depth;
-    uint32_t ports;               /* Port uniqueness mask. */
-    uint8_t slaves[31];           /* Per-port bitmap for addresses 1..247. */
-    MapInfo *maps;               /* Most recently opened map at the head. */
-    Name *references;             /* Map names referenced by devices. */
-    Page *pages;                 /* Released before returning to YamlApp_Run. */
-    char *parts[128];             /* Temporary view of one inline collection. */
+    uint32_t ports;
+    uint8_t slaves[31];
+    MapInfo *maps;
+    Name *references;
+    Page *pages;
+    char *parts[128];
+
+    /* Collector state (materialized on VALID). */
+    PortNode *col_ports;
+    PortNode *current_port;
+    DeviceNode *col_devices;
+    uint32_t port_counter;
+    uint32_t device_counter;
+    uint32_t state_counter;
+    uint32_t fault_counter;
+    uint32_t invalid_counter;
+    uint32_t read_counter;
+    uint32_t register_counter;
+    uint32_t map_ordinal_counter;
+
+    /* Site metadata. */
+    const char *site_plant_id;
+    const char *site_case_id;
+    const char *site_plant_name;
+    uint32_t site_poll_interval_s;
+    struct RegLabelNode *site_labels;
+    uint32_t site_label_count;
+
+    /* Network metadata. */
+    const char *net_dhcp;
+    const char *net_ntp;
+
+    /* Push metadata. */
+    const char *push_url;
+    const char *push_token;
+    uint32_t push_timeout_ms;
+    uint32_t push_backoff_ms_count;
+    const uint32_t *push_backoff_ms;
 } Validator;
 
 /* Allocate zeroed, pointer-aligned metadata. Only pointers and 32-bit
@@ -484,6 +639,19 @@ static void *Reserve(Validator *v, size_t bytes)
     void *result = page->data + page->used;
     page->used += bytes;
     return result;
+}
+
+/* Copy s into the validator's page chain. Returns NULL when allocation
+ * fails or s is NULL. The returned pointer is valid until the workspace
+ * is freed, which is exactly what collector nodes need. */
+static const char *PageStr(Validator *v, const char *s)
+{
+    if (s == NULL) return NULL;
+    size_t len = strlen(s) + 1U;
+    char *buf = Reserve(v, len);
+    if (!buf) return NULL;
+    memcpy(buf, s, len);
+    return buf;
 }
 
 /* A report contains copies, never pointers into the temporary line buffer. */
@@ -640,6 +808,16 @@ static YamlApp_CheckError_t CheckRecord(Validator *v, Location at, char *text)
 
     uint32_t address = 0, words = 0;
     double low = 0, high = 0;
+    DeviceNode *dn = NULL;
+    if (at.scope == YV_DEVICE)
+    {
+        dn = Reserve(v, sizeof(*dn));
+        if (!dn) return YAML_CHECK_MEMORY;
+        dn->device_ordinal = v->device_counter++;
+        dn->port_ordinal = v->current_port ? v->current_port->port_ordinal : 0;
+        dn->next = v->col_devices;
+        v->col_devices = dn;
+    }
     for (unsigned i = 0; i < count; ++i)
     {
         char *key = v->parts[i];
@@ -652,20 +830,19 @@ static YamlApp_CheckError_t CheckRecord(Validator *v, Location at, char *text)
         if (error) return error;
         if (!YamlVal_Scalar(&value, 0U)) return YAML_CHECK_INVALID_VALUE;
 
-        if (at.scope == YV_DEVICE)
+          if (at.scope == YV_DEVICE)
         {
             if (!strcmp(key, "slave"))
             {
-                /* Address uniqueness is local to this bus. */
                 uint32_t slave;
                 if (!Number(value, 247U, false, &slave) || !slave) return YAML_CHECK_SLAVE;
                 uint8_t mask = (uint8_t)(1U << (slave % 8U));
                 if (v->slaves[slave / 8U] & mask) return YAML_CHECK_DUPLICATE_SLAVE;
                 v->slaves[slave / 8U] |= mask;
+                dn->slave = slave;
             }
             else if (!strcmp(key, "map"))
             {
-                /* Resolve this reference after reading all map definitions. */
                 if (strlen(value) > 127U) return YAML_CHECK_INVALID_VALUE;
                 Name *ref = Reserve(v, sizeof(Name) + strlen(value) + 1U);
                 if (!ref) return YAML_CHECK_MEMORY;
@@ -673,19 +850,44 @@ static YamlApp_CheckError_t CheckRecord(Validator *v, Location at, char *text)
                 ref->at = at;
                 ref->next = v->references;
                 v->references = ref;
+                dn->map = PageStr(v, value);
+                if (!dn->map) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "model"))
+            {
+                dn->model = PageStr(v, value);
+                if (!dn->model) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "zone"))
+            {
+                dn->zone = PageStr(v, value);
+                if (!dn->zone) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "device_no"))
+            {
+                dn->device_no = PageStr(v, value);
+                if (!dn->device_no) return YAML_CHECK_MEMORY;
             }
         }
-        else if (at.scope == YV_SERIAL)
+               else if (at.scope == YV_SERIAL)
         {
             if (!strcmp(key, "register"))
             {
                 if (!Number(value, 65536U, false, &address)) return YAML_CHECK_ADDRESS_RANGE;
+                v->maps->has_serial = 1;
+                v->maps->serial_register = address;
             }
             else if (!strcmp(key, "count"))
             {
                 if (!Number(value, 125U, false, &words) || !words) return YAML_CHECK_READ_RANGE;
+                v->maps->serial_count = words;
             }
-            else if (strcmp(value, "ascii")) return YAML_CHECK_DATA_TYPE;
+            else
+            {
+                if (strcmp(value, "ascii")) return YAML_CHECK_DATA_TYPE;
+                v->maps->serial_type = PageStr(v, value);
+                if (!v->maps->serial_type) return YAML_CHECK_MEMORY;
+            }
         }
         else if (at.scope == YV_PHASE_LOSS)
         {
@@ -693,8 +895,19 @@ static YamlApp_CheckError_t CheckRecord(Validator *v, Location at, char *text)
             if (!strcmp(key, "low_v")) low = strtod(value, NULL);
             else high = strtod(value, NULL);
         }
-        else if (!YamlVal_Name(key, 0U)) return YAML_CHECK_INVALID_VALUE;
-    }
+        else if (at.scope == YV_LABELS)
+        {
+            if (!YamlVal_Name(key, 0U)) return YAML_CHECK_INVALID_VALUE;
+            struct RegLabelNode *ln = Reserve(v, sizeof(*ln));
+            if (!ln) return YAML_CHECK_MEMORY;
+            ln->key = PageStr(v, key);
+            ln->value = PageStr(v, value);
+            if (!ln->key || !ln->value) return YAML_CHECK_MEMORY;
+            ln->next = v->site_labels;
+            v->site_labels = ln;
+            v->site_label_count++;
+        }
+        else if (!YamlVal_Name(key, 0U)) return YAML_CHECK_INVALID_VALUE;    }
 
     /* A record is counted only after all required members are present. */
     uint32_t required = (1UL << rules[at.scope].required) - 1U;
@@ -702,6 +915,12 @@ static YamlApp_CheckError_t CheckRecord(Validator *v, Location at, char *text)
     if (at.scope == YV_DEVICE) v->report->device_count++;
     if (at.scope == YV_SERIAL && !RememberSpan(v, at, address, words)) return YAML_CHECK_MEMORY;
     if (at.scope == YV_PHASE_LOSS && (low < 0 || high <= low)) return YAML_CHECK_INVALID_VALUE;
+    if (at.scope == YV_PHASE_LOSS)
+    {
+        v->maps->has_phase_loss = 1;
+        v->maps->phase_low_v = low;
+        v->maps->phase_high_v = high;
+    }
     return YAML_CHECK_NONE;
 }
 
@@ -713,6 +932,125 @@ static YamlApp_CheckError_t CheckList(Validator *v, Location at, char *key, char
     unsigned count = SplitFlow(text, '[', items, 128U);
     if (!count) return YAML_CHECK_SYNTAX;
     uint32_t first = 0, width = 0;
+        /* YV_FAULT_CODES: one entry per named fault (key) with one or more
+     * code ranges. Rewriting here so the flat range array can be built
+     * alongside the existing validation. */
+    if (at.scope == YV_FAULT_CODES)
+    {
+        FaultNode *fn = Reserve(v, sizeof(*fn));
+        if (!fn) return YAML_CHECK_MEMORY;
+        fn->fault_ordinal = v->fault_counter++;
+        fn->map_ordinal = v->maps->map_ordinal;
+        fn->name = PageStr(v, key);
+        if (!fn->name) return YAML_CHECK_MEMORY;
+        uint32_t *ranges = Reserve(v, count * 2U * sizeof(uint32_t));
+        if (!ranges) return YAML_CHECK_MEMORY;
+        uint32_t range_count = 0;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (items[i][0] == '[')
+            {
+                char *bounds[2];
+                uint32_t lo, hi;
+                if (SplitFlow(items[i], '[', bounds, 2U) != 2 ||
+                    !Number(bounds[0], 65535U, true, &lo) ||
+                    !Number(bounds[1], 65535U, true, &hi) || lo > hi)
+                    return YAML_CHECK_INVALID_VALUE;
+                ranges[range_count * 2U] = lo;
+                ranges[range_count * 2U + 1U] = hi;
+            }
+            else
+            {
+                uint32_t n;
+                if (!Number(items[i], 65535U, true, &n)) return YAML_CHECK_INVALID_VALUE;
+                ranges[range_count * 2U] = n;
+                ranges[range_count * 2U + 1U] = n;
+            }
+            range_count++;
+        }
+        fn->range_count = range_count;
+        fn->ranges_flat = ranges;
+        fn->next = v->maps->faults;
+        v->maps->faults = fn;
+        return YAML_CHECK_NONE;
+    }
+
+    /* YV_PORT retry_ms and YV_PUSH backoff_ms: keep the parsed values. */
+    if (!strcmp(key, "retry_ms") && at.scope == YV_PORT)
+    {
+        uint32_t *retry = Reserve(v, count * sizeof(uint32_t));
+        if (!retry) return YAML_CHECK_MEMORY;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (!Number(items[i], UINT32_MAX, false, &retry[i]))
+                return YAML_CHECK_INVALID_VALUE;
+        }
+        v->current_port->retry_ms = retry;
+        v->current_port->retry_ms_count = count;
+        return YAML_CHECK_NONE;
+    }
+    if (!strcmp(key, "backoff_ms") && at.scope == YV_PUSH)
+    {
+        uint32_t *backoff = Reserve(v, count * sizeof(uint32_t));
+        if (!backoff) return YAML_CHECK_MEMORY;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (!Number(items[i], UINT32_MAX, false, &backoff[i]))
+                return YAML_CHECK_INVALID_VALUE;
+            if (i > 0 && backoff[i] < backoff[i - 1])
+                return YAML_CHECK_INVALID_VALUE;
+        }
+        v->push_backoff_ms = backoff;
+        v->push_backoff_ms_count = count;
+        return YAML_CHECK_NONE;
+    }
+
+    /* YV_FAULTS only_in_states. */
+    if (!strcmp(key, "only_in_states") && at.scope == YV_FAULTS)
+    {
+        uint32_t *st = Reserve(v, count * sizeof(uint32_t));
+        if (!st) return YAML_CHECK_MEMORY;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (!Number(items[i], 65535U, true, &st[i]))
+                return YAML_CHECK_INVALID_VALUE;
+        }
+        v->maps->fault_only_in_states = st;
+        v->maps->fault_only_in_states_count = count;
+        return YAML_CHECK_NONE;
+    }
+
+    /* YV_MPPT voltage / current: keep the channel list, still create
+     * the coverage span for each entry. */
+    if (at.scope == YV_MPPT &&
+        (!strcmp(key, "voltage") || !strcmp(key, "current")))
+    {
+        uint32_t *list = Reserve(v, count * sizeof(uint32_t));
+        if (!list) return YAML_CHECK_MEMORY;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            uint32_t n;
+            if (!Number(items[i], 65536U, false, &n)) return YAML_CHECK_ADDRESS_RANGE;
+            list[i] = n;
+            if (!RememberSpan(v, at, n, 1U)) return YAML_CHECK_MEMORY;
+        }
+        if (!strcmp(key, "voltage"))
+        {
+            v->maps->mppt_volts = list;
+            v->maps->mppt_volts_count = count;
+            v->maps->volts = count;
+        }
+        else
+        {
+            v->maps->mppt_amps = list;
+            v->maps->mppt_amps_count = count;
+            v->maps->amps = count;
+        }
+        v->maps->mpptLocation = at;
+        v->report->metric_count += count;
+        return YAML_CHECK_NONE;
+    }
+
     if (at.scope == YV_READS || at.scope == YV_REGISTERS)
     {
         /* Rows use [start, count] or [address, type, scale, name, ...]. */
@@ -721,7 +1059,9 @@ static YamlApp_CheckError_t CheckList(Validator *v, Location at, char *key, char
         {
             if (count != 2 || !Number(items[1], 2000U, false, &width) || !width)
                 return YAML_CHECK_READ_RANGE;
-            if (!RememberSpan(v, at, first, width)) return YAML_CHECK_MEMORY;
+                    Span *span = RememberSpan(v, at, first, width);
+            if (!span) return YAML_CHECK_MEMORY;
+            span->ordinal = v->read_counter++;
             v->report->read_group_count++;
             return YAML_CHECK_NONE;
         }
@@ -754,6 +1094,14 @@ static YamlApp_CheckError_t CheckList(Validator *v, Location at, char *key, char
         if (!YamlVal_Decimal(items[2])) return YAML_CHECK_SCALE;
         if (!YamlVal_Scalar(&items[3], 0U) || !YamlVal_Name(items[3], 1U))
             return YAML_CHECK_METRIC_NAME;
+        Span *span = RememberSpan(v, at, first, width);
+        if (!span) return YAML_CHECK_MEMORY;
+        span->bit = !strcmp(items[1], "bool");
+        span->ordinal = v->register_counter++;
+        span->data_type = PageStr(v, items[1]);
+        span->metric_name = PageStr(v, items[3]);
+        span->scale = strtod(items[2], NULL);
+        if (!span->data_type || !span->metric_name) return YAML_CHECK_MEMORY;
         for (unsigned i = 4; i < count; i += 2)
         {
             if (!YamlVal_Scalar(&items[i], 0U) || !YamlVal_Name(items[i], 0U) ||
@@ -762,42 +1110,46 @@ static YamlApp_CheckError_t CheckList(Validator *v, Location at, char *key, char
             {
                 if (!strcmp(items[i], items[j])) return YAML_CHECK_DUPLICATE_KEY;
             }
+            struct RegLabelNode *ln = Reserve(v, sizeof(*ln));
+            if (!ln) return YAML_CHECK_MEMORY;
+            ln->key = PageStr(v, items[i]);
+            ln->value = PageStr(v, items[i + 1]);
+            if (!ln->key || !ln->value) return YAML_CHECK_MEMORY;
+            ln->next = span->labels;
+            span->labels = ln;
+            span->label_count++;
         }
-        Span *span = RememberSpan(v, at, first, width);
-        if (!span) return YAML_CHECK_MEMORY;
-        span->bit = !strcmp(items[1], "bool");
         v->report->register_count++;
         v->report->metric_count++;
         return YAML_CHECK_NONE;
     }
 
     /* Invalid-value tables refer to real registers too. */
+    InvalidNode *inode = NULL;
     if (at.scope == YV_INVALID_VALUES)
     {
         if (!Number(key, 65536U, false, &first)) return YAML_CHECK_ADDRESS_RANGE;
         if (!RememberSpan(v, at, first, 1U)) return YAML_CHECK_MEMORY;
+        inode = Reserve(v, sizeof(*inode));
+        if (!inode) return YAML_CHECK_MEMORY;
+        inode->invalid_ordinal = v->invalid_counter++;
+        inode->map_ordinal = v->maps->map_ordinal;
+        inode->address = first;
+        inode->value_count = count;
+        if (count)
+        {
+            uint32_t *vals = Reserve(v, count * sizeof(uint32_t));
+            if (!vals) return YAML_CHECK_MEMORY;
+            inode->values = vals;
+        }
+        inode->next = v->maps->invalid;
+        v->maps->invalid = inode;
     }
     if (at.scope == YV_PUSH && count != 2) return YAML_CHECK_INVALID_VALUE;
     for (unsigned i = 0; i < count; ++i)
     {
         uint32_t n;
-        if (at.scope == YV_FAULT_CODES && items[i][0] == '[')
-        {
-            /* Fault definitions accept individual codes and inclusive ranges. */
-            char *bounds[2];
-            uint32_t low, high;
-            if (SplitFlow(items[i], '[', bounds, 2U) != 2 ||
-                !Number(bounds[0], 65535U, true, &low) ||
-                !Number(bounds[1], 65535U, true, &high) || low > high)
-                return YAML_CHECK_INVALID_VALUE;
-            continue;
-        }
-        if (at.scope == YV_MPPT)
-        {
-            if (!Number(items[i], 65536U, false, &n)) return YAML_CHECK_ADDRESS_RANGE;
-            if (!RememberSpan(v, at, n, 1U)) return YAML_CHECK_MEMORY;
-        }
-        else if (at.scope == YV_PORT || at.scope == YV_PUSH)
+        if (at.scope == YV_PORT || at.scope == YV_PUSH)
         {
             /* Collect no retry policy here. Only validate delay values. */
             if (!Number(items[i], UINT32_MAX, false, &n)) return YAML_CHECK_INVALID_VALUE;
@@ -805,13 +1157,11 @@ static YamlApp_CheckError_t CheckList(Validator *v, Location at, char *key, char
             if (at.scope == YV_PUSH && n < first) return YAML_CHECK_INVALID_VALUE;
         }
         else if (!Number(items[i], 65535U, true, &n)) return YAML_CHECK_INVALID_VALUE;
-    }
-    if (at.scope == YV_MPPT)
-    {
-        v->maps->mpptLocation = at;
-        if (!strcmp(key, "voltage")) v->maps->volts = count;
-        else v->maps->amps = count;
-        v->report->metric_count += count;
+        
+        if (at.scope == YV_INVALID_VALUES && inode)
+        {
+            ((uint32_t *)inode->values)[i] = n;
+        }
     }
     return YAML_CHECK_NONE;
 }
@@ -868,6 +1218,14 @@ static YamlApp_CheckError_t CheckEntry(Validator *v, char *entry, uint32_t line)
         }
         if (at.scope != YV_PORTS) return CheckList(v, at, "", text);
 
+        /* C8a: begin a new port record for the collector. */
+        PortNode *pn = Reserve(v, sizeof(*pn));
+        if (!pn) return YAML_CHECK_MEMORY;
+        pn->port_ordinal = v->port_counter++;
+        pn->next = v->col_ports;
+        v->col_ports = pn;
+        v->current_port = pn;
+
         memset(v->slaves, 0, sizeof(v->slaves));
         at.scope = YV_PORT;
         at.column = (uint32_t)(text - entry) + 1U;
@@ -907,6 +1265,8 @@ static YamlApp_CheckError_t CheckEntry(Validator *v, char *entry, uint32_t line)
             MapInfo *map = Reserve(v, sizeof(MapInfo));
             if (!map) return YAML_CHECK_MEMORY;
             map->name = frame->keys->text;
+            /* C8b: record ordinal for output placement. */
+            map->map_ordinal = v->map_ordinal_counter++;
             map->next = v->maps;
             v->maps = map;
             v->report->map_count++;
@@ -970,36 +1330,64 @@ static YamlApp_CheckError_t CheckEntry(Validator *v, char *entry, uint32_t line)
             if (!integer || n != 1U) return YAML_CHECK_SCHEMA;
             break;
         case YV_PORT:
-            /* Check the physical bus number independently of the UART instance. */
+            /* Check the physical bus number independently of the UART instance.
+             * C8c: also capture every port scalar into the collector. */
             if (!strcmp(key, "port"))
             {
                 if (!integer || !n || n > 6U) return YAML_CHECK_PORT;
                 if (v->ports & (1UL << n)) return YAML_CHECK_DUPLICATE_PORT;
                 v->ports |= 1UL << n;
                 v->report->port_count++;
+                v->current_port->port = n;
             }
             else if (!strcmp(key, "baudrate"))
             {
                 if (!integer || n < YAML_VALIDATION_MIN_BAUDRATE ||
                     n > YAML_VALIDATION_MAX_BAUDRATE) return YAML_CHECK_BAUDRATE;
+                v->current_port->baudrate = n;
             }
             else if (!strcmp(key, "data_bits"))
             {
                 if (!integer || n != 8U) return YAML_CHECK_DATA_BITS;
+                v->current_port->data_bits = n;
             }
             else if (!strcmp(key, "stop_bits"))
             {
                 if (!integer || (n != 1U && n != 2U)) return YAML_CHECK_STOP_BITS;
+                v->current_port->stop_bits = n;
             }
             else if (!strcmp(key, "parity"))
             {
                 if (strcmp(value, "none") && strcmp(value, "even") && strcmp(value, "odd"))
                     return YAML_CHECK_PARITY;
+                v->current_port->parity = PageStr(v, value);
+                if (!v->current_port->parity) return YAML_CHECK_MEMORY;
             }
-            else if (strcmp(key, "name") && (!integer || !n)) return YAML_CHECK_INVALID_VALUE;
+            else if (!strcmp(key, "name"))
+            {
+                v->current_port->name = PageStr(v, value);
+                if (!v->current_port->name) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "timeout_ms"))
+            {
+                if (!integer || !n) return YAML_CHECK_INVALID_VALUE;
+                v->current_port->timeout_ms = n;
+            }
+            else if (!strcmp(key, "attempts"))
+            {
+                if (!integer || !n) return YAML_CHECK_INVALID_VALUE;
+                v->current_port->attempts = n;
+            }
+            else if (!strcmp(key, "frame_gap_ms"))
+            {
+                if (!integer || !n) return YAML_CHECK_INVALID_VALUE;
+                v->current_port->frame_gap_ms = n;
+            }
+            else if (!integer || !n) return YAML_CHECK_INVALID_VALUE;
             break;
         case YV_MAP_FIELDS:
-            /* Schema 1 declares FC and address base separately. */
+            /* Schema 1 declares FC and address base separately.
+             * C8d: capture word_order into the map. */
             if (!strcmp(key, "fc"))
             {
                 if (!integer || !n || n > 4U) return YAML_CHECK_FUNCTION_CODE;
@@ -1010,53 +1398,551 @@ static YamlApp_CheckError_t CheckEntry(Validator *v, char *entry, uint32_t line)
                 if (!integer || n > 1U) return YAML_CHECK_BASE;
                 map->base = n;
             }
-            else if (!strcmp(key, "word_order") && strcmp(value, "little") && strcmp(value, "big"))
-                return YAML_CHECK_WORD_ORDER;
+            else if (!strcmp(key, "word_order"))
+            {
+                if (strcmp(value, "little") && strcmp(value, "big"))
+                    return YAML_CHECK_WORD_ORDER;
+                map->word_order = PageStr(v, value);
+                if (!map->word_order) return YAML_CHECK_MEMORY;
+            }
             break;
         case YV_STRINGS:
-        case YV_MPPT:
-            /* Schema 1 uses one unsigned word per string/MPPT channel. */
+            /* C8e: split YV_STRINGS from YV_MPPT so each captures its own fields. */
             if (!strcmp(key, "type"))
             {
                 if (strcmp(value, "u16") && strcmp(value, "uint16")) return YAML_CHECK_DATA_TYPE;
+                map->has_strings = 1;
+                map->strings_type = PageStr(v, value);
+                if (!map->strings_type) return YAML_CHECK_MEMORY;
             }
             else if (!strcmp(key, "first"))
             {
                 if (!integer || n > 65536U) return YAML_CHECK_ADDRESS_RANGE;
                 map->strings = RememberSpan(v, at, n, 1U);
                 if (!map->strings) return YAML_CHECK_MEMORY;
+                map->strings_first = n;
             }
             else if (!strcmp(key, "per_mppt"))
             {
                 if (!integer || !n || n > 65536U) return YAML_CHECK_INVALID_VALUE;
                 map->stringsPerMppt = n;
             }
-            else if (!YamlVal_Decimal(value)) return YAML_CHECK_SCALE;
+            else if (!strcmp(key, "scale"))
+            {
+                if (!YamlVal_Decimal(value)) return YAML_CHECK_SCALE;
+                map->strings_scale = strtod(value, NULL);
+            }
+            else
+            {
+                return YAML_CHECK_INVALID_VALUE;
+            }
             break;
-        /* Both optional diagnostic registers require a mapped word. */
+        case YV_MPPT:
+            /* C8e: separate branch; type + scales captured. The voltage /
+             * current lists are dispatched via CheckList (the "voltage" /
+             * "current" keys above) and land in the collector there. */
+            if (!strcmp(key, "type"))
+            {
+                if (strcmp(value, "u16") && strcmp(value, "uint16")) return YAML_CHECK_DATA_TYPE;
+                map->has_mppt = 1;
+                map->mppt_type = PageStr(v, value);
+                if (!map->mppt_type) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "voltage_scale"))
+            {
+                if (!YamlVal_Decimal(value)) return YAML_CHECK_SCALE;
+                map->mppt_voltage_scale = strtod(value, NULL);
+            }
+            else if (!strcmp(key, "current_scale"))
+            {
+                if (!YamlVal_Decimal(value)) return YAML_CHECK_SCALE;
+                map->mppt_current_scale = strtod(value, NULL);
+            }
+            else
+            {
+                return YAML_CHECK_INVALID_VALUE;
+            }
+            break;
+        /* Both optional diagnostic registers require a mapped word.
+         * C8f: split the two cases so each records its presence flag. */
         case YV_WORK_STATE:
+            if (!integer || n > 65536U) return YAML_CHECK_ADDRESS_RANGE;
+            if (!RememberSpan(v, at, n, 1U)) return YAML_CHECK_MEMORY;
+            map->has_work_state = 1;
+            map->work_state_register = n;
+            break;
         case YV_FAULTS:
             if (!integer || n > 65536U) return YAML_CHECK_ADDRESS_RANGE;
             if (!RememberSpan(v, at, n, 1U)) return YAML_CHECK_MEMORY;
+            map->has_fault = 1;
+            map->fault_register = n;
             break;
         case YV_STATES:
-            if (!integer || n > 65535U || !Number(key, 65535U, true, &n))
-                return YAML_CHECK_INVALID_VALUE;
+        {
+            /* C8g: capture the state-code -> numeric-label pair into the
+             * per-map collector. Schema 1 still requires a numeric value. */
+            uint32_t label_code = n;
+            uint32_t state_code;
+            if (!integer || n > 65535U) return YAML_CHECK_INVALID_VALUE;
+            if (!Number(key, 65535U, true, &state_code)) return YAML_CHECK_INVALID_VALUE;
+            StateNode *sn = Reserve(v, sizeof(*sn));
+            if (!sn) return YAML_CHECK_MEMORY;
+            sn->state_ordinal = v->state_counter++;
+            sn->map_ordinal = map->map_ordinal;
+            sn->state_code = state_code;
+            sn->label_code = label_code;
+            sn->next = map->states;
+            map->states = sn;
             break;
+        }
         case YV_NETWORK:
-            if (!strcmp(key, "dhcp") && strcmp(value, "true") && strcmp(value, "false"))
-                return YAML_CHECK_INVALID_VALUE;
+            /* C8h: capture dhcp / ntp scalars. */
+            if (!strcmp(key, "dhcp"))
+            {
+                if (strcmp(value, "true") && strcmp(value, "false"))
+                    return YAML_CHECK_INVALID_VALUE;
+                v->net_dhcp = PageStr(v, value);
+                if (!v->net_dhcp) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "ntp"))
+            {
+                v->net_ntp = PageStr(v, value);
+                if (!v->net_ntp) return YAML_CHECK_MEMORY;
+            }
             break;
         case YV_SITE:
+            /* C8i: split YV_SITE from YV_PUSH and capture each side. */
+            if (!strcmp(key, "poll_interval_s"))
+            {
+                if (!integer || n == 0U) return YAML_CHECK_INVALID_VALUE;
+                v->site_poll_interval_s = n;
+            }
+            else if (!strcmp(key, "plant_id"))
+            {
+                v->site_plant_id = PageStr(v, value);
+                if (!v->site_plant_id) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "case_id"))
+            {
+                v->site_case_id = PageStr(v, value);
+                if (!v->site_case_id) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "plant_name"))
+            {
+                v->site_plant_name = PageStr(v, value);
+                if (!v->site_plant_name) return YAML_CHECK_MEMORY;
+            }
+            break;
         case YV_PUSH:
-            if ((!strcmp(key, "poll_interval_s") || !strcmp(key, "timeout_ms")) &&
-                (!integer || n == 0U)) return YAML_CHECK_INVALID_VALUE;
+            if (!strcmp(key, "timeout_ms"))
+            {
+                if (!integer || n == 0U) return YAML_CHECK_INVALID_VALUE;
+                v->push_timeout_ms = n;
+            }
+            else if (!strcmp(key, "url"))
+            {
+                v->push_url = PageStr(v, value);
+                if (!v->push_url) return YAML_CHECK_MEMORY;
+            }
+            else if (!strcmp(key, "token"))
+            {
+                v->push_token = PageStr(v, value);
+                if (!v->push_token) return YAML_CHECK_MEMORY;
+            }
             break;
         default:
             return YAML_CHECK_SYNTAX;
-    }
-    return YAML_CHECK_NONE;
+    }  return YAML_CHECK_NONE;
 }
+
+/* -------------------------------------------------------------------------
+ *  Materialize collector lists into flat heap arrays. Called once per
+ *  accepted file. Returns NULL on allocation failure; the validation
+ *  result is still VALID (report->extracted == NULL).
+ * ------------------------------------------------------------------------- */
+void YamlApp_ExtractedFree(YamlApp_Extracted_t *ex);   /* fwd decl */
+
+static YamlApp_Extracted_t *Extract_Materialize(Validator *v)
+{
+    YamlApp_Extracted_t *ex = pvPortMalloc(sizeof(*ex));
+    if (!ex) return NULL;
+    memset(ex, 0, sizeof(*ex));
+
+    /* Count everything we will emit. */
+    uint32_t port_count = 0, device_count = 0;
+    for (PortNode *p = v->col_ports; p; p = p->next) port_count++;
+    for (DeviceNode *d = v->col_devices; d; d = d->next) device_count++;
+
+    uint32_t map_count = v->map_ordinal_counter;
+    uint32_t read_count = v->read_counter;
+    uint32_t register_count = v->register_counter;
+    uint32_t state_count = v->state_counter;
+    uint32_t fault_count = v->fault_counter;
+    uint32_t invalid_count = v->invalid_counter;
+    uint32_t mppt_count = 0, strings_count = 0;
+    for (MapInfo *m = v->maps; m; m = m->next)
+    {
+        if (m->has_mppt) mppt_count++;
+        if (m->has_strings) strings_count++;
+    }
+
+    /* Allocate each array. Counts are zero for absent sections. */
+    if (port_count)     { ex->ports     = pvPortMalloc(port_count     * sizeof(YamlApp_PortCfg_t));     if (!ex->ports)     goto fail; }
+    if (device_count)   { ex->devices   = pvPortMalloc(device_count   * sizeof(YamlApp_DeviceCfg_t));   if (!ex->devices)   goto fail; }
+    if (map_count)      { ex->maps      = pvPortMalloc(map_count      * sizeof(YamlApp_MapCfg_t));      if (!ex->maps)      goto fail; }
+    if (read_count)     { ex->reads     = pvPortMalloc(read_count     * sizeof(YamlApp_ReadGroup_t));   if (!ex->reads)     goto fail; }
+    if (register_count) { ex->registers = pvPortMalloc(register_count * sizeof(YamlApp_RegisterDef_t)); if (!ex->registers) goto fail; }
+    if (mppt_count)     { ex->mppt      = pvPortMalloc(mppt_count     * sizeof(YamlApp_MpptCfg_t));     if (!ex->mppt)      goto fail; }
+    if (strings_count)  { ex->strings   = pvPortMalloc(strings_count  * sizeof(YamlApp_StringsCfg_t));  if (!ex->strings)   goto fail; }
+    if (state_count)    { ex->states    = pvPortMalloc(state_count    * sizeof(YamlApp_StateEntry_t));  if (!ex->states)    goto fail; }
+    if (fault_count)    { ex->faults    = pvPortMalloc(fault_count    * sizeof(YamlApp_FaultEntry_t));  if (!ex->faults)    goto fail; }
+    if (invalid_count)  { ex->invalid   = pvPortMalloc(invalid_count  * sizeof(YamlApp_InvalidEntry_t));if (!ex->invalid)   goto fail; }
+
+    ex->port_count = port_count;
+    ex->device_count = device_count;
+    ex->map_count = map_count;
+    ex->read_count = read_count;
+    ex->register_count = register_count;
+    ex->mppt_count = mppt_count;
+    ex->strings_count = strings_count;
+    ex->state_count = state_count;
+    ex->fault_count = fault_count;
+    ex->invalid_count = invalid_count;
+
+    /* Ports: place by ordinal. */
+    for (PortNode *p = v->col_ports; p; p = p->next)
+    {
+        YamlApp_PortCfg_t *dst = &ex->ports[p->port_ordinal];
+        dst->port = p->port;
+        dst->baudrate = p->baudrate;
+        dst->data_bits = p->data_bits;
+        dst->stop_bits = p->stop_bits;
+        if (p->parity) { dst->parity = pvPortMalloc(strlen(p->parity) + 1); if (!dst->parity) goto fail; strcpy(dst->parity, p->parity); }
+        if (p->name)   { dst->name   = pvPortMalloc(strlen(p->name)   + 1); if (!dst->name)   goto fail; strcpy(dst->name,   p->name);   }
+        dst->timeout_ms = p->timeout_ms;
+        dst->attempts = p->attempts;
+        dst->frame_gap_ms = p->frame_gap_ms;
+        dst->retry_ms_count = p->retry_ms_count;
+        if (p->retry_ms_count)
+        {
+            dst->retry_ms = pvPortMalloc(p->retry_ms_count * sizeof(uint32_t));
+            if (!dst->retry_ms) goto fail;
+            memcpy(dst->retry_ms, p->retry_ms, p->retry_ms_count * sizeof(uint32_t));
+        }
+    }
+
+    /* Devices: place by ordinal. */
+    for (DeviceNode *d = v->col_devices; d; d = d->next)
+    {
+        YamlApp_DeviceCfg_t *dst = &ex->devices[d->device_ordinal];
+        dst->port_index = d->port_ordinal;
+        dst->slave = d->slave;
+        if (d->map)       { dst->map       = pvPortMalloc(strlen(d->map)       + 1); if (!dst->map)       goto fail; strcpy(dst->map,       d->map);       }
+        if (d->model)     { dst->model     = pvPortMalloc(strlen(d->model)     + 1); if (!dst->model)     goto fail; strcpy(dst->model,     d->model);     }
+        if (d->zone)      { dst->zone      = pvPortMalloc(strlen(d->zone)      + 1); if (!dst->zone)      goto fail; strcpy(dst->zone,      d->zone);      }
+        if (d->device_no) { dst->device_no = pvPortMalloc(strlen(d->device_no) + 1); if (!dst->device_no) goto fail; strcpy(dst->device_no, d->device_no); }
+    }
+
+    /* Maps plus per-map sub-arrays. Walk maps by ordinal. */
+    uint32_t read_pos = 0, reg_pos = 0, mppt_pos = 0, strings_pos = 0;
+    for (MapInfo *m = v->maps; m; m = m->next)
+    {
+        uint32_t mo = m->map_ordinal;
+        YamlApp_MapCfg_t *dst = &ex->maps[mo];
+        if (m->name)       { dst->name       = pvPortMalloc(strlen(m->name)       + 1); if (!dst->name)       goto fail; strcpy(dst->name,       m->name);       }
+        if (m->word_order) { dst->word_order = pvPortMalloc(strlen(m->word_order) + 1); if (!dst->word_order) goto fail; strcpy(dst->word_order, m->word_order); }
+        dst->fc = m->fc;
+        dst->base = m->base;
+        dst->has_serial = m->has_serial;
+        dst->serial_register = m->serial_register;
+        dst->serial_count = m->serial_count;
+        if (m->serial_type) { dst->serial_type = pvPortMalloc(strlen(m->serial_type) + 1); if (!dst->serial_type) goto fail; strcpy(dst->serial_type, m->serial_type); }
+        dst->has_work_state = m->has_work_state;
+        dst->work_state_register = m->work_state_register;
+        dst->has_fault = m->has_fault;
+        dst->fault_register = m->fault_register;
+        dst->fault_only_in_states_count = m->fault_only_in_states_count;
+        if (m->fault_only_in_states_count)
+        {
+            dst->fault_only_in_states = pvPortMalloc(m->fault_only_in_states_count * sizeof(uint32_t));
+            if (!dst->fault_only_in_states) goto fail;
+            memcpy(dst->fault_only_in_states, m->fault_only_in_states, m->fault_only_in_states_count * sizeof(uint32_t));
+        }
+        dst->has_phase_loss = m->has_phase_loss;
+        dst->phase_low_v = m->phase_low_v;
+        dst->phase_high_v = m->phase_high_v;
+        dst->has_mppt = m->has_mppt;
+        if (m->mppt_type) { dst->mppt_type = pvPortMalloc(strlen(m->mppt_type) + 1); if (!dst->mppt_type) goto fail; strcpy(dst->mppt_type, m->mppt_type); }
+        dst->mppt_voltage_scale = m->mppt_voltage_scale;
+        dst->mppt_current_scale = m->mppt_current_scale;
+        dst->has_strings = m->has_strings;
+        if (m->strings_type) { dst->strings_type = pvPortMalloc(strlen(m->strings_type) + 1); if (!dst->strings_type) goto fail; strcpy(dst->strings_type, m->strings_type); }
+        dst->strings_scale = m->strings_scale;
+        dst->strings_first = m->strings_first;
+        dst->strings_per_mppt = m->stringsPerMppt;
+
+        /* Reads: place at ordinal; also record map index. */
+        for (Span *sp = m->reads; sp; sp = sp->next)
+        {
+            YamlApp_ReadGroup_t *rd = &ex->reads[sp->ordinal];
+            rd->map_index = mo;
+            rd->start = sp->first;
+            rd->count = sp->width;
+            read_pos++;
+        }
+        (void)read_pos;
+
+        /* Registers: only spans with metric metadata came from YV_REGISTERS. */
+        for (Span *sp = m->values; sp; sp = sp->next)
+        {
+            if (sp->metric_name == NULL) continue;
+            YamlApp_RegisterDef_t *rd = &ex->registers[sp->ordinal];
+            rd->map_index = mo;
+            rd->address = sp->first;
+            rd->scale = sp->scale;
+            if (sp->data_type)   { rd->data_type   = pvPortMalloc(strlen(sp->data_type)   + 1); if (!rd->data_type)   goto fail; strcpy(rd->data_type,   sp->data_type);   }
+            if (sp->metric_name) { rd->metric_name = pvPortMalloc(strlen(sp->metric_name) + 1); if (!rd->metric_name) goto fail; strcpy(rd->metric_name, sp->metric_name); }
+            rd->label_count = sp->label_count;
+            if (sp->label_count)
+            {
+                rd->labels = pvPortMalloc(sp->label_count * sizeof(YamlApp_Label_t));
+                if (!rd->labels) goto fail;
+                uint32_t li = sp->label_count;
+                for (struct RegLabelNode *ln = sp->labels; ln; ln = ln->next)
+                {
+                    li--;
+                    rd->labels[li].key   = pvPortMalloc(strlen(ln->key)   + 1); if (!rd->labels[li].key)   goto fail; strcpy(rd->labels[li].key,   ln->key);
+                    rd->labels[li].value = pvPortMalloc(strlen(ln->value) + 1); if (!rd->labels[li].value) goto fail; strcpy(rd->labels[li].value, ln->value);
+                }
+            }
+            reg_pos++;
+        }
+        (void)reg_pos;
+
+        /* MPPT: one entry per map that had a block. */
+        if (m->has_mppt)
+        {
+            YamlApp_MpptCfg_t *md = &ex->mppt[mppt_pos++];
+            md->map_index = mo;
+            if (m->mppt_type) { md->type = pvPortMalloc(strlen(m->mppt_type) + 1); if (!md->type) goto fail; strcpy(md->type, m->mppt_type); }
+            md->voltage_scale = m->mppt_voltage_scale;
+            md->current_scale = m->mppt_current_scale;
+            md->volts_count = m->mppt_volts_count;
+            if (m->mppt_volts_count)
+            {
+                md->volts = pvPortMalloc(m->mppt_volts_count * sizeof(uint32_t));
+                if (!md->volts) goto fail;
+                memcpy(md->volts, m->mppt_volts, m->mppt_volts_count * sizeof(uint32_t));
+            }
+            md->amps_count = m->mppt_amps_count;
+            if (m->mppt_amps_count)
+            {
+                md->amps = pvPortMalloc(m->mppt_amps_count * sizeof(uint32_t));
+                if (!md->amps) goto fail;
+                memcpy(md->amps, m->mppt_amps, m->mppt_amps_count * sizeof(uint32_t));
+            }
+        }
+
+        /* Strings: one entry per map that had a block. */
+        if (m->has_strings)
+        {
+            YamlApp_StringsCfg_t *sd = &ex->strings[strings_pos++];
+            sd->map_index = mo;
+            if (m->strings_type) { sd->type = pvPortMalloc(strlen(m->strings_type) + 1); if (!sd->type) goto fail; strcpy(sd->type, m->strings_type); }
+            sd->scale = m->strings_scale;
+            sd->first = m->strings_first;
+            sd->per_mppt = m->stringsPerMppt;
+        }
+    }
+
+    /* States: place by ordinal. */
+    for (MapInfo *m = v->maps; m; m = m->next)
+    {
+        for (StateNode *sn = m->states; sn; sn = sn->next)
+        {
+            YamlApp_StateEntry_t *sd = &ex->states[sn->state_ordinal];
+            sd->map_index = sn->map_ordinal;
+            sd->state_code = sn->state_code;
+            sd->label_code = sn->label_code;
+        }
+    }
+
+    /* Faults: place by ordinal. */
+    for (MapInfo *m = v->maps; m; m = m->next)
+    {
+        for (FaultNode *fn = m->faults; fn; fn = fn->next)
+        {
+            YamlApp_FaultEntry_t *fd = &ex->faults[fn->fault_ordinal];
+            fd->map_index = fn->map_ordinal;
+            if (fn->name) { fd->name = pvPortMalloc(strlen(fn->name) + 1); if (!fd->name) goto fail; strcpy(fd->name, fn->name); }
+            fd->range_count = fn->range_count;
+            if (fn->range_count)
+            {
+                fd->ranges = pvPortMalloc(fn->range_count * sizeof(YamlApp_CodeRange_t));
+                if (!fd->ranges) goto fail;
+                for (uint32_t ri = 0; ri < fn->range_count; ++ri)
+                {
+                    fd->ranges[ri].code_lo = fn->ranges_flat[ri * 2];
+                    fd->ranges[ri].code_hi = fn->ranges_flat[ri * 2 + 1];
+                }
+            }
+        }
+    }
+
+    /* Invalid values: place by ordinal. */
+    for (MapInfo *m = v->maps; m; m = m->next)
+    {
+        for (InvalidNode *in = m->invalid; in; in = in->next)
+        {
+            YamlApp_InvalidEntry_t *dst = &ex->invalid[in->invalid_ordinal];
+            dst->map_index = in->map_ordinal;
+            dst->address = in->address;
+            dst->value_count = in->value_count;
+            if (in->value_count)
+            {
+                dst->values = pvPortMalloc(in->value_count * sizeof(uint32_t));
+                if (!dst->values) goto fail;
+                memcpy(dst->values, in->values, in->value_count * sizeof(uint32_t));
+            }
+        }
+    }
+
+    /* Site scalars. */
+    if (v->site_plant_id)   { ex->site_plant_id   = pvPortMalloc(strlen(v->site_plant_id)   + 1); if (!ex->site_plant_id)   goto fail; strcpy(ex->site_plant_id,   v->site_plant_id);   }
+    if (v->site_case_id)    { ex->site_case_id    = pvPortMalloc(strlen(v->site_case_id)    + 1); if (!ex->site_case_id)    goto fail; strcpy(ex->site_case_id,    v->site_case_id);    }
+    if (v->site_plant_name) { ex->site_plant_name = pvPortMalloc(strlen(v->site_plant_name) + 1); if (!ex->site_plant_name) goto fail; strcpy(ex->site_plant_name, v->site_plant_name); }
+    ex->site_poll_interval_s = v->site_poll_interval_s;
+    ex->site_label_count = v->site_label_count;
+    if (v->site_label_count)
+    {
+        ex->site_labels = pvPortMalloc(v->site_label_count * sizeof(YamlApp_Label_t));
+        if (!ex->site_labels) goto fail;
+        uint32_t li = v->site_label_count;
+        for (struct RegLabelNode *ln = v->site_labels; ln; ln = ln->next)
+        {
+            li--;
+            ex->site_labels[li].key   = pvPortMalloc(strlen(ln->key)   + 1); if (!ex->site_labels[li].key)   goto fail; strcpy(ex->site_labels[li].key,   ln->key);
+            ex->site_labels[li].value = pvPortMalloc(strlen(ln->value) + 1); if (!ex->site_labels[li].value) goto fail; strcpy(ex->site_labels[li].value, ln->value);
+        }
+    }
+
+    /* Network scalars. */
+    if (v->net_dhcp) { ex->net_dhcp = pvPortMalloc(strlen(v->net_dhcp) + 1); if (!ex->net_dhcp) goto fail; strcpy(ex->net_dhcp, v->net_dhcp); }
+    if (v->net_ntp)  { ex->net_ntp  = pvPortMalloc(strlen(v->net_ntp)  + 1); if (!ex->net_ntp)  goto fail; strcpy(ex->net_ntp,  v->net_ntp);  }
+
+    /* Push scalars. */
+    if (v->push_url)   { ex->push_url   = pvPortMalloc(strlen(v->push_url)   + 1); if (!ex->push_url)   goto fail; strcpy(ex->push_url,   v->push_url);   }
+    if (v->push_token) { ex->push_token = pvPortMalloc(strlen(v->push_token) + 1); if (!ex->push_token) goto fail; strcpy(ex->push_token, v->push_token); }
+    ex->push_timeout_ms = v->push_timeout_ms;
+    ex->push_backoff_ms_count = v->push_backoff_ms_count;
+    if (v->push_backoff_ms_count)
+    {
+        ex->push_backoff_ms = pvPortMalloc(v->push_backoff_ms_count * sizeof(uint32_t));
+        if (!ex->push_backoff_ms) goto fail;
+        memcpy(ex->push_backoff_ms, v->push_backoff_ms, v->push_backoff_ms_count * sizeof(uint32_t));
+    }
+
+    return ex;
+
+fail:
+    YamlApp_ExtractedFree(ex);
+    return NULL;
+}
+
+/* Release an extracted configuration. Safe on partially-built structures
+ * because every array and string is NULL-initialized and only freed if
+ * non-NULL. */
+void YamlApp_ExtractedFree(YamlApp_Extracted_t *ex)
+{
+    if (!ex) return;
+
+    for (uint32_t i = 0; i < ex->port_count; ++i)
+    {
+        vPortFree(ex->ports[i].parity);
+        vPortFree(ex->ports[i].name);
+        vPortFree(ex->ports[i].retry_ms);
+    }
+    vPortFree(ex->ports);
+
+    for (uint32_t i = 0; i < ex->device_count; ++i)
+    {
+        vPortFree(ex->devices[i].map);
+        vPortFree(ex->devices[i].model);
+        vPortFree(ex->devices[i].zone);
+        vPortFree(ex->devices[i].device_no);
+    }
+    vPortFree(ex->devices);
+
+    for (uint32_t i = 0; i < ex->map_count; ++i)
+    {
+        vPortFree(ex->maps[i].name);
+        vPortFree(ex->maps[i].word_order);
+        vPortFree(ex->maps[i].serial_type);
+        vPortFree(ex->maps[i].fault_only_in_states);
+        vPortFree(ex->maps[i].mppt_type);
+        vPortFree(ex->maps[i].strings_type);
+    }
+    vPortFree(ex->maps);
+
+    vPortFree(ex->reads);
+
+    for (uint32_t i = 0; i < ex->register_count; ++i)
+    {
+        vPortFree(ex->registers[i].data_type);
+        vPortFree(ex->registers[i].metric_name);
+        for (uint32_t li = 0; li < ex->registers[i].label_count; ++li)
+        {
+            vPortFree(ex->registers[i].labels[li].key);
+            vPortFree(ex->registers[i].labels[li].value);
+        }
+        vPortFree(ex->registers[i].labels);
+    }
+    vPortFree(ex->registers);
+
+    for (uint32_t i = 0; i < ex->mppt_count; ++i)
+    {
+        vPortFree(ex->mppt[i].type);
+        vPortFree(ex->mppt[i].volts);
+        vPortFree(ex->mppt[i].amps);
+    }
+    vPortFree(ex->mppt);
+
+    for (uint32_t i = 0; i < ex->strings_count; ++i)
+        vPortFree(ex->strings[i].type);
+    vPortFree(ex->strings);
+
+    vPortFree(ex->states);
+
+    for (uint32_t i = 0; i < ex->fault_count; ++i)
+    {
+        vPortFree(ex->faults[i].name);
+        vPortFree(ex->faults[i].ranges);
+    }
+    vPortFree(ex->faults);
+
+    for (uint32_t i = 0; i < ex->invalid_count; ++i)
+        vPortFree(ex->invalid[i].values);
+    vPortFree(ex->invalid);
+
+    vPortFree(ex->site_plant_id);
+    vPortFree(ex->site_case_id);
+    vPortFree(ex->site_plant_name);
+    for (uint32_t i = 0; i < ex->site_label_count; ++i)
+    {
+        vPortFree(ex->site_labels[i].key);
+        vPortFree(ex->site_labels[i].value);
+    }
+    vPortFree(ex->site_labels);
+
+    vPortFree(ex->net_dhcp);
+    vPortFree(ex->net_ntp);
+    vPortFree(ex->push_url);
+    vPortFree(ex->push_token);
+    vPortFree(ex->push_backoff_ms);
+
+    vPortFree(ex);
+}
+
 
 /* Validate either the active file or DOWNLOAD.TMP using the same callback.
  * storage owns the SD reply queue. argument points to the caller's report.
@@ -1066,6 +1952,12 @@ YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const 
     YamlApp_ValidationReport_t *report = argument;
     /* Reject invalid caller arguments before opening a file. */
     if (!report || !storage || !path) return YAML_VALIDATION_IO_ERROR;
+    /* Drop any extraction left over from a previous call. */
+    if (report->extracted != NULL)
+    {
+        YamlApp_ExtractedFree(report->extracted);
+        report->extracted = NULL;
+    }
     memset(report, 0, sizeof(*report));
     report->line = report->column = 1U;
 
@@ -1276,7 +2168,8 @@ YamlApp_Validation_t YamlApp_ValidateModbusFile(SdFile_Client_t *storage, const 
         }
     }
     /* A successful report has no failing field. */
-    Locate(v, (Location){line, 1U, YV_ROOT}, "");
+        /* All semantic checks passed — materialize the extraction. */
+    report->extracted = Extract_Materialize(v);
 
 cleanup:
     /* Close exactly once after every successful open, even on a syntax error.
